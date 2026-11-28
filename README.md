@@ -28,14 +28,20 @@ the configuration into the current instance.
 
 To use this provider plugin:
 
-1. Enable experimental plugins in your Traefik configuration ("v0.1.0" - check latest version):
+1. Enable the local plugin in the static configuration (source must be available at
+   `./plugins-local/src/github.com/smartloft/traefik-provider-swx`):
+
     ```yaml
     experimental:
-      plugins:
+      localPlugins:
         traefik-provider:
-          moduleName: "github.com/im-kulikov/traefik-provider"
-          version: "v0.1.0"
+          moduleName: "github.com/smartloft/traefik-provider-swx"
     ```
+
+    Use `localPlugins` only. Adding an `experimental.plugins.traefik-provider` entry as
+    well downloads the upstream module under the same plugin name and collides on start.
+    Keep the `providers.plugin.traefik-provider` key unchanged: it is what gives routers
+    their `@traefik-provider` suffix.
 
 2. Configure the provider:
     ```yaml

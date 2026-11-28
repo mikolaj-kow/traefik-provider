@@ -1,4 +1,4 @@
-module github.com/im-kulikov/traefik-provider
+module github.com/smartloft/traefik-provider-swx
 
 go 1.24.0
 

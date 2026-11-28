@@ -2,7 +2,7 @@ displayName: Traefik as provider
 type: provider
 iconPath: .github/logo.png
 
-import: github.com/im-kulikov/traefik-provider
+import: github.com/smartloft/traefik-provider-swx
 
 summary: 'Traefik Provider - A Traefik provider that automatically configures routing based on another Traefik'
 
