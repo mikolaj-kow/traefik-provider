@@ -29,13 +29,13 @@ the configuration into the current instance.
 To use this provider plugin:
 
 1. Enable the local plugin in the static configuration (source must be available at
-   `./plugins-local/src/github.com/smartloft/traefik-provider-swx`):
+   `./plugins-local/src/github.com/smartloft/traefik-provider-fabric`):
 
     ```yaml
     experimental:
       localPlugins:
         traefik-provider:
-          moduleName: "github.com/smartloft/traefik-provider-swx"
+          moduleName: "github.com/smartloft/traefik-provider-fabric"
     ```
 
     Use `localPlugins` only. Adding an `experimental.plugins.traefik-provider` entry as

@@ -1,4 +1,4 @@
-module github.com/smartloft/traefik-provider-swx
+module github.com/smartloft/traefik-provider-fabric
 
 go 1.24.0
 

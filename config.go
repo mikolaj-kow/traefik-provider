@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/smartloft/traefik-provider-swx/internal"
+	"github.com/smartloft/traefik-provider-fabric/internal"
 )
 
 // TLS is the public counterpart of internal.TLS. It is optional so existing

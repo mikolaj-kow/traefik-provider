@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/traefik/genconf/dynamic"
 
-	"github.com/smartloft/traefik-provider-swx/internal"
+	"github.com/smartloft/traefik-provider-fabric/internal"
 )
 
 // rawDataFor returns a minimal /api/rawdata payload advertising a single router

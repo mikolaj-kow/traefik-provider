@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/traefik/genconf/dynamic"
 
-	"github.com/smartloft/traefik-provider-swx/internal"
+	"github.com/smartloft/traefik-provider-fabric/internal"
 )
 
 // deadAddr binds a port and releases it immediately, so connections to it are
