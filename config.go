@@ -1,4 +1,4 @@
-package traefik_provider
+package traefik_provider_fabric
 
 import (
 	"errors"
