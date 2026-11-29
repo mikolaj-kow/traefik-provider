@@ -14,6 +14,8 @@ import (
 )
 
 func TestConfig_validateHardening(t *testing.T) {
+	ptr := func(v int) *int { return &v }
+
 	valid := func() *Config {
 		return &Config{
 			ConnTimeout:  defaultTestConnTimeout,
@@ -45,8 +47,13 @@ func TestConfig_validateHardening(t *testing.T) {
 		},
 		{
 			name:   "max redirects 11",
-			modify: func(c *Config) { c.MaxRedirects = 11 },
+			modify: func(c *Config) { c.MaxRedirects = ptr(11) },
 			want:   "wrong max redirects: 11",
+		},
+		{
+			name:   "max redirects minus one",
+			modify: func(c *Config) { c.MaxRedirects = ptr(-1) },
+			want:   "wrong max redirects: -1",
 		},
 		{
 			name:   "max response bytes 1024",
@@ -135,7 +142,13 @@ func TestConfig_validateDefaultsAndHosts(t *testing.T) {
 
 	require.NoError(t, cfg.Validate())
 	require.Equal(t, DefaultMaxResponseBytes, cfg.MaxResponseBytes)
-	require.Equal(t, DefaultMaxRedirects, cfg.MaxRedirects)
+	require.NotNil(t, cfg.MaxRedirects)
+	require.Equal(t, DefaultMaxRedirects, *cfg.MaxRedirects)
+
+	zero := 0
+	cfg.MaxRedirects = &zero
+	require.NoError(t, cfg.Validate())
+	require.Zero(t, *cfg.MaxRedirects, "an explicit zero must survive validation")
 
 	cfg.Endpoints[0].Host = "leaf.example.com."
 	require.NoError(t, cfg.Validate())

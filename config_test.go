@@ -3,6 +3,7 @@ package traefik_provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -111,7 +112,10 @@ func TestConfig_jsonDecode(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(decoded), &cfg))
 	require.NoError(t, cfg.validate())
 	require.Equal(t, 1048576, cfg.Config.MaxResponseBytes)
-	require.Equal(t, internal.DefaultMaxRedirects, cfg.Config.MaxRedirects)
+	require.NotNil(t, cfg.MaxRedirects)
+	require.Zero(t, *cfg.MaxRedirects)
+	require.NotNil(t, cfg.Config.MaxRedirects)
+	require.Zero(t, *cfg.Config.MaxRedirects)
 
 	const absent = `{"connTimeout":"15s","pollInterval":"5s",` +
 		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
@@ -120,10 +124,75 @@ func TestConfig_jsonDecode(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(absent), &defaults))
 	require.NoError(t, defaults.validate())
 	require.Equal(t, internal.DefaultMaxResponseBytes, defaults.Config.MaxResponseBytes)
-	require.Equal(t, internal.DefaultMaxRedirects, defaults.Config.MaxRedirects)
+	require.NotNil(t, defaults.MaxRedirects)
+	require.Equal(t, internal.DefaultMaxRedirects, *defaults.MaxRedirects)
+	require.NotNil(t, defaults.Config.MaxRedirects)
+	require.Equal(t, internal.DefaultMaxRedirects, *defaults.Config.MaxRedirects)
+}
+
+func TestConfig_redirectBudget(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/rawdata" {
+			http.Redirect(w, r, "/api/rawdata-final", http.StatusFound)
+
+			return
+		}
+
+		_, _ = w.Write(rawDataFor("app"))
+	}))
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+
+	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+
+	tests := []struct {
+		name    string
+		field   string
+		refused bool
+	}{
+		{name: "explicit zero refuses the redirect", field: `,"maxRedirects":0`, refused: true},
+		{name: "absent field follows the redirect", field: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"connTimeout":"15s","pollInterval":"5s"%s,`+
+				`"endpoints":[{"host":%q,"apiPort":%d,"webPort":%d}]}`,
+				tt.field, addr.IP.String(), addr.Port, addr.Port)
+
+			var cfg Config
+			require.NoError(t, json.Unmarshal([]byte(payload), &cfg))
+
+			p, err := New(t.Context(), &cfg, tt.name)
+			require.NoError(t, err)
+
+			out := make(chan *dynamic.Configuration, 1)
+			err = p.clients[0].FetchRaw(t.Context(), out)
+
+			if tt.refused {
+				require.ErrorIs(t, err, internal.ErrRedirectRefused)
+				require.Len(t, out, 1)
+				require.Nil(t, <-out, "redirected content must not be published")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, out, 1)
+
+			msg := <-out
+			require.NotNil(t, msg)
+			require.Contains(t, msg.HTTP.Routers, internal.PrepareName("app", addr.String()))
+		})
+	}
 }
 
 func TestConfig_validateHardening(t *testing.T) {
+	ptr := func(v int) *int { return &v }
+
 	valid := func() *Config {
 		return &Config{
 			ConnTimeout:  "15s",
@@ -149,8 +218,13 @@ func TestConfig_validateHardening(t *testing.T) {
 		},
 		{
 			name:   "max redirects 11",
-			modify: func(c *Config) { c.MaxRedirects = 11 },
+			modify: func(c *Config) { c.MaxRedirects = ptr(11) },
 			want:   "wrong max redirects: 11",
+		},
+		{
+			name:   "max redirects minus one",
+			modify: func(c *Config) { c.MaxRedirects = ptr(-1) },
+			want:   "wrong max redirects: -1",
 		},
 		{
 			name:   "max response bytes 1024",

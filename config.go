@@ -26,7 +26,7 @@ type Config struct {
 	ConnTimeout      string     `json:"connTimeout"      yaml:"connTimeout"      toml:"connTimeout"      mapstructure:"connTimeout"`
 	PollInterval     string     `json:"pollInterval"     yaml:"pollInterval"     toml:"pollInterval"     mapstructure:"pollInterval"`
 	MaxResponseBytes int        `json:"maxResponseBytes" yaml:"maxResponseBytes" toml:"maxResponseBytes" mapstructure:"maxResponseBytes"`
-	MaxRedirects     int        `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
+	MaxRedirects     *int       `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
 	Endpoints        []Endpoint `json:"endpoints"        yaml:"endpoints"        toml:"endpoints"        mapstructure:"endpoints"`
 	TLSResolver      *string    `json:"tlsResolver"      yaml:"tlsResolver"      toml:"tlsResolver"      mapstructure:"tlsResolver"`
 
@@ -62,11 +62,12 @@ func (c *Config) validate() error {
 	if c.MaxResponseBytes == 0 {
 		c.MaxResponseBytes = internal.DefaultMaxResponseBytes
 	}
-	if c.MaxRedirects == 0 {
-		c.MaxRedirects = internal.DefaultMaxRedirects
+	if c.MaxRedirects == nil {
+		redirects := internal.DefaultMaxRedirects
+		c.MaxRedirects = &redirects
 	}
 
-	if err = internal.ValidateOptions(c.MaxResponseBytes, c.MaxRedirects); err != nil {
+	if err = internal.ValidateOptions(c.MaxResponseBytes, *c.MaxRedirects); err != nil {
 		return err
 	}
 

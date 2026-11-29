@@ -31,7 +31,7 @@ type Config struct {
 	ConnTimeout      time.Duration `json:"connTimeout"      yaml:"connTimeout"      toml:"connTimeout"      mapstructure:"connTimeout"`
 	PollInterval     time.Duration `json:"pollInterval"     yaml:"pollInterval"     toml:"pollInterval"     mapstructure:"pollInterval"`
 	MaxResponseBytes int           `json:"maxResponseBytes" yaml:"maxResponseBytes" toml:"maxResponseBytes" mapstructure:"maxResponseBytes"`
-	MaxRedirects     int           `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
+	MaxRedirects     *int          `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
 	Endpoints        []Endpoint    `json:"endpoints"        yaml:"endpoints"        toml:"endpoints"        mapstructure:"endpoints"`
 	TLSResolver      *string       `json:"tlsResolver"      yaml:"tlsResolver"      toml:"tlsResolver"      mapstructure:"tlsResolver"`
 }
@@ -58,8 +58,9 @@ func (c *Config) applyDefaults() {
 		c.MaxResponseBytes = DefaultMaxResponseBytes
 	}
 
-	if c.MaxRedirects == 0 {
-		c.MaxRedirects = DefaultMaxRedirects
+	if c.MaxRedirects == nil {
+		redirects := DefaultMaxRedirects
+		c.MaxRedirects = &redirects
 	}
 }
 
@@ -72,15 +73,15 @@ func (c *Config) responseBytes() int {
 }
 
 func (c *Config) redirects() int {
-	if c.MaxRedirects == 0 {
+	if c.MaxRedirects == nil {
 		return DefaultMaxRedirects
 	}
 
-	return c.MaxRedirects
+	return *c.MaxRedirects
 }
 
-// ValidateOptions checks the response limit and the redirect budget. Zero is
-// an unset value and must be replaced by the defaults before calling it.
+// ValidateOptions checks the response limit and the redirect budget. An
+// explicit zero is a valid budget; only negative or excessive values fail.
 func ValidateOptions(maxBytes, maxRedirects int) error {
 	if maxBytes < MinResponseBytes || maxBytes > MaxAllowedResponseBytes {
 		return fmt.Errorf("wrong max response bytes: %d", maxBytes)
@@ -135,7 +136,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("wrong poll interval: %s", c.PollInterval)
 	}
 
-	if err := ValidateOptions(c.MaxResponseBytes, c.MaxRedirects); err != nil {
+	if err := ValidateOptions(c.MaxResponseBytes, c.redirects()); err != nil {
 		return err
 	}
 
