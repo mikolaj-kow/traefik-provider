@@ -338,9 +338,15 @@ func (c *Client) rejectByPolicy(key string, item *dynamic.Router) bool {
 		return false
 	}
 
-	log.Printf("WARN: router %q rejected by policy: %s", key, reason)
+	if c.policy.mode() == policyEnforce {
+		log.Printf("WARN: router %q rejected by policy: %s", key, reason)
 
-	return c.policy.mode() == policyEnforce
+		return true
+	}
+
+	log.Printf("WARN: router %q violates policy (warn mode, kept): %s", key, reason)
+
+	return false
 }
 
 func routerKeys(res *dynamic.Configuration) []string {

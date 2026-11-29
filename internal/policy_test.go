@@ -393,13 +393,18 @@ func TestPrepareResponse_policyModes(t *testing.T) {
 				require.Nil(t, router)
 			}
 
-			warns := strings.Count(logs.String(), "rejected by policy")
 			if tt.mode == policyOff {
-				require.Zero(t, warns)
+				require.Zero(t, logs.String())
 
 				return
 			}
-			require.Positive(t, warns)
+			if tt.mode == policyWarn {
+				require.Contains(t, logs.String(), "violates policy (warn mode, kept)")
+				require.NotContains(t, logs.String(), "rejected by policy")
+
+				return
+			}
+			require.Contains(t, logs.String(), "rejected by policy")
 		})
 	}
 }
