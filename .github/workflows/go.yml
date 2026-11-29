@@ -125,8 +125,10 @@ jobs:
           mkdir -p "$PLUGIN"
           # vendor/ jest potrzebny: Yaegi stamtad laduje genconf/dynamic
           tar --exclude=.git --exclude=plugins-local -cf - . | tar -xf - -C "$PLUGIN"
-          # v2 tylko w jednorazowej kopii; manifest w repo zostaje bez zmian
-          printf '\nruntimeVersion: v2\n' >> "$PLUGIN/.traefik.yml"
+          # v2 w jednorazowej kopii; dodaj tylko gdy manifest w repo go nie ma
+          if ! grep -q '^runtimeVersion:' "$PLUGIN/.traefik.yml"; then
+            printf '\nruntimeVersion: v2\n' >> "$PLUGIN/.traefik.yml"
+          fi
 
       - name: Publish router through local plugin
         run: |
