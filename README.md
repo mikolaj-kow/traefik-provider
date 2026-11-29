@@ -87,6 +87,10 @@ Each endpoint in `endpoints` should include:
 * `webPort`: Port used for service routing
 * `tls.ignoreInsecure`: should be true, if you use HTTPS between public and private traefik, but need self-signed certs
 
+Ports must be in `1..65535`; IPv6 literals (for example `::1`) are supported.
+Startup probes are diagnostic only: a `4xx` on `webPort` is normal, a `5xx` is
+logged as unhealthy, and any endpoint is retried on the next poll.
+
 ## Use Case
 
 This provider is useful for:

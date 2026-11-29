@@ -60,9 +60,15 @@ func (c *Config) validate() error {
 		if endpoint.API <= 0 {
 			return fmt.Errorf("empty #%d endpoint apiPort: %d", i, endpoint.API)
 		}
+		if endpoint.API > 65535 {
+			return fmt.Errorf("invalid #%d endpoint apiPort: %d", i, endpoint.API)
+		}
 
 		if endpoint.WEB <= 0 {
 			return fmt.Errorf("empty #%d endpoint webPort: %d", i, endpoint.WEB)
+		}
+		if endpoint.WEB > 65535 {
+			return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
 		}
 
 		internalEndpoint := internal.Endpoint{

@@ -1,6 +1,14 @@
 package internal
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,4 +44,74 @@ func TestConfig_validate(t *testing.T) {
 
 	cfg.Endpoints[0].WEB = 8080
 	require.NoError(t, cfg.Validate())
+
+	cfg.Endpoints[0].API = 65536
+	require.ErrorContains(t, cfg.Validate(), "invalid #0 endpoint apiPort: 65536")
+	cfg.Endpoints[0].API = 8080
+
+	cfg.Endpoints[0].WEB = 65536
+	require.ErrorContains(t, cfg.Validate(), "invalid #0 endpoint webPort: 65536")
+}
+
+func TestEndpoint_buildURI_ipv6(t *testing.T) {
+	e := Endpoint{Host: "::1", API: 8080, WEB: 8081}
+	require.Equal(t, "http://[::1]:8080/", e.buildURI(e.API, "/"))
+	require.Equal(t, "http://[::1]:8081/api/rawdata", e.buildURI(e.WEB, "/api/rawdata"))
+
+	e.TLS = &TLS{}
+	require.Equal(t, "https://[::1]:8080/", e.buildURI(e.API, "/"))
+}
+
+func TestPrepareClients_probeStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	cfg := &Config{
+		ConnTimeout:  time.Second,
+		PollInterval: time.Second,
+		Endpoints:    []Endpoint{{Host: "127.0.0.1", API: 1, WEB: 1}},
+	}
+	// Point the probes at the 5xx test server without changing the published
+	// endpoint (which would need a real port).
+	host, portText, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	require.NoError(t, err)
+	port := 0
+	_, err = fmt.Sscanf(portText, "%d", &port)
+	require.NoError(t, err)
+	cfg.Endpoints[0].Host = host
+	cfg.Endpoints[0].API = port
+	cfg.Endpoints[0].WEB = port
+
+	clients, err := cfg.PrepareClients(context.Background())
+	require.NoError(t, err)
+	require.Len(t, clients, 1)
+	require.Contains(t, buf.String(), "endpoint unhealthy at startup (HTTP 500)")
+}
+
+func TestPrepareClients_clonesDefaultTransport(t *testing.T) {
+	cfg := &Config{
+		ConnTimeout:  time.Second,
+		PollInterval: time.Second,
+		Endpoints: []Endpoint{{
+			Host: "127.0.0.1", API: 1, WEB: 1, TLS: &TLS{IgnoreInsecure: true},
+		}},
+	}
+
+	clients, err := cfg.PrepareClients(context.Background())
+	require.NoError(t, err)
+	require.Len(t, clients, 1)
+
+	transport, ok := clients[0].Transport.(*http.Transport)
+	require.True(t, ok)
+	require.True(t, transport.TLSClientConfig.InsecureSkipVerify)
+	require.Greater(t, transport.MaxIdleConns, 0, "default transport settings must be preserved")
+	require.Greater(t, transport.IdleConnTimeout, time.Duration(0))
+	require.True(t, transport.ForceAttemptHTTP2)
 }

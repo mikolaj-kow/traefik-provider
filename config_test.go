@@ -35,6 +35,14 @@ func TestConfig_validate(t *testing.T) {
 
 	cfg.Endpoints[0].API = 8080
 	require.ErrorContains(t, cfg.validate(), "empty #0 endpoint webPort")
+
+	cfg.Endpoints[0].WEB = 8080
+	cfg.Endpoints[0].API = 65536
+	require.ErrorContains(t, cfg.validate(), "invalid #0 endpoint apiPort: 65536")
+	cfg.Endpoints[0].API = 8080
+
+	cfg.Endpoints[0].WEB = 65536
+	require.ErrorContains(t, cfg.validate(), "invalid #0 endpoint webPort: 65536")
 }
 
 func TestConfig_validate_tlsDefault(t *testing.T) {
