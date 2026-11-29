@@ -5,13 +5,20 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/im-kulikov/traefik-provider/internal"
+	"github.com/mikolaj-kow/traefik-provider/internal"
 )
+
+// TLS is the public counterpart of internal.TLS. It is optional so existing
+// configurations (without a tls block) keep working unchanged.
+type TLS struct {
+	IgnoreInsecure bool `json:"ignoreInsecure" yaml:"ignoreInsecure" toml:"ignoreInsecure" mapstructure:"ignoreInsecure"`
+}
 
 type Endpoint struct {
 	Host string `json:"host"    yaml:"host"    toml:"host"    mapstructure:"host"`
 	API  int    `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
 	WEB  int    `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
+	TLS  *TLS   `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
 }
 
 type Config struct {
@@ -53,16 +60,28 @@ func (c *Config) validate() error {
 		if endpoint.API <= 0 {
 			return fmt.Errorf("empty #%d endpoint apiPort: %d", i, endpoint.API)
 		}
+		if endpoint.API > 65535 {
+			return fmt.Errorf("invalid #%d endpoint apiPort: %d", i, endpoint.API)
+		}
 
 		if endpoint.WEB <= 0 {
 			return fmt.Errorf("empty #%d endpoint webPort: %d", i, endpoint.WEB)
 		}
+		if endpoint.WEB > 65535 {
+			return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
+		}
 
-		c.Config.Endpoints = append(c.Config.Endpoints, internal.Endpoint{
+		internalEndpoint := internal.Endpoint{
 			Host: endpoint.Host,
 			API:  endpoint.API,
 			WEB:  endpoint.WEB,
-		})
+		}
+
+		if endpoint.TLS != nil {
+			internalEndpoint.TLS = &internal.TLS{IgnoreInsecure: endpoint.TLS.IgnoreInsecure}
+		}
+
+		c.Config.Endpoints = append(c.Config.Endpoints, internalEndpoint)
 	}
 
 	if c.TLSResolver != nil {

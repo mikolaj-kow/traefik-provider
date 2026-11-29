@@ -28,14 +28,20 @@ the configuration into the current instance.
 
 To use this provider plugin:
 
-1. Enable experimental plugins in your Traefik configuration ("v0.1.0" - check latest version):
+1. Enable the local plugin in the static configuration (source must be available at
+   `./plugins-local/src/github.com/mikolaj-kow/traefik-provider`):
+
     ```yaml
     experimental:
-      plugins:
+      localPlugins:
         traefik-provider:
-          moduleName: "github.com/im-kulikov/traefik-provider"
-          version: "v0.1.0"
+          moduleName: "github.com/mikolaj-kow/traefik-provider"
     ```
+
+    Use `localPlugins` only. Adding an `experimental.plugins.traefik-provider` entry as
+    well downloads the upstream module under the same plugin name and collides on start.
+    Keep the `providers.plugin.traefik-provider` key unchanged: it is what gives routers
+    their `@traefik-provider` suffix.
 
 2. Configure the provider:
     ```yaml
@@ -53,6 +59,14 @@ To use this provider plugin:
               tls:
                 ignoreInsecure: true
     ```
+
+## Runtime (Yaegi v2)
+
+The plugin manifest requests `runtimeVersion: v2`, so this version requires
+**Traefik 3.8.0 or newer**. Yaegi v2 runs code with compiled-Go semantics
+(correct `reflect`/`json` behaviour, generics, iterators) and adds execution,
+goroutine and memory guardrails. Traefik 3.7.x only has Yaegi v1 and is not
+supported by this branch.
 
 ## Configuration
 
@@ -81,6 +95,10 @@ Each endpoint in `endpoints` should include:
 * `webPort`: Port used for service routing
 * `tls.ignoreInsecure`: should be true, if you use HTTPS between public and private traefik, but need self-signed certs
 
+Ports must be in `1..65535`; IPv6 literals (for example `::1`) are supported.
+Startup probes are diagnostic only: a `4xx` on `webPort` is normal, a `5xx` is
+logged as unhealthy, and any endpoint is retried on the next poll.
+
 ## Use Case
 
 This provider is useful for:
@@ -105,6 +123,16 @@ This plugin makes it possible to:
 - Filter them using labels (e.g. `traefik-internal=true`)
 - Configure routing on the primary node without duplicating setup
 - Apply unified access policies and security settings
+
+#### Router attributes (fork v0.3.1-swx.1)
+
+Discovered routers keep their `priority`, `entryPoints` and `middlewares`.
+Middleware definitions are copied from the source `/api/rawdata` and referenced
+by their bare name under this provider; `@internal` and undefined
+(foreign-provider) middleware references are skipped so they cannot disable the
+router on the destination. `ruleSyntax` is **not** propagated: the vendored
+`github.com/traefik/genconf` v0.5.2 (latest release) has no such field on
+`dynamic.Router`.
 
 ### ✅ Perfect for:
 
