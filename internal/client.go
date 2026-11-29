@@ -25,6 +25,7 @@ type Client struct {
 	maxResponseBytes int
 	passthrough      map[string]struct{}
 	policy           *Policy
+	auth             *requestAuth
 }
 
 const (
@@ -271,6 +272,9 @@ func (c *Client) httpCall(ctx context.Context) (*dynamic.Configuration, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
+	if c.auth != nil {
+		req.Header.Set(c.auth.name, c.auth.value)
+	}
 
 	var res *http.Response
 	if res, err = c.Do(req); err != nil {

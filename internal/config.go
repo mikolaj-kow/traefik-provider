@@ -2,7 +2,6 @@ package internal
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -20,11 +19,8 @@ type Endpoint struct {
 	API    int     `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
 	WEB    int     `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
 	TLS    *TLS    `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
+	Auth   *Auth   `json:"auth"    yaml:"auth"    toml:"auth"    mapstructure:"auth"`
 	Policy *Policy `json:"policy"  yaml:"policy"  toml:"policy"  mapstructure:"policy"`
-}
-
-type TLS struct {
-	IgnoreInsecure bool `json:"ignoreInsecure" yaml:"ignoreInsecure" toml:"ignoreInsecure" mapstructure:"ignoreInsecure"`
 }
 
 //nolint:lll // The config tag pattern needs four keys on every field.
@@ -35,6 +31,8 @@ type Config struct {
 	MaxRedirects           *int          `json:"maxRedirects"           yaml:"maxRedirects"           toml:"maxRedirects"           mapstructure:"maxRedirects"`
 	PassthroughMiddlewares []string      `json:"passthroughMiddlewares" yaml:"passthroughMiddlewares" toml:"passthroughMiddlewares" mapstructure:"passthroughMiddlewares"`
 	Policy                 *Policy       `json:"policy"                 yaml:"policy"                 toml:"policy"                 mapstructure:"policy"`
+	TLS                    *TLS          `json:"tls"                    yaml:"tls"                    toml:"tls"                    mapstructure:"tls"`
+	Auth                   *Auth         `json:"auth"                   yaml:"auth"                   toml:"auth"                   mapstructure:"auth"`
 	Endpoints              []Endpoint    `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
 	TLSResolver            *string       `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
 }
@@ -143,6 +141,22 @@ func (c *Config) policyFor(endpoint Endpoint) *Policy {
 	return c.Policy
 }
 
+func (c *Config) tlsFor(endpoint Endpoint) *TLS {
+	if endpoint.TLS != nil {
+		return endpoint.TLS
+	}
+
+	return c.TLS
+}
+
+func (c *Config) authFor(endpoint Endpoint) *Auth {
+	if endpoint.Auth != nil {
+		return endpoint.Auth
+	}
+
+	return c.Auth
+}
+
 func (c *Config) middlewareTypes() map[string]struct{} {
 	types := c.PassthroughMiddlewares
 	if len(types) == 0 {
@@ -225,6 +239,14 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if err := ValidateTLS(c.TLS); err != nil {
+		return err
+	}
+
+	if err := ValidateAuth(c.Auth); err != nil {
+		return err
+	}
+
 	if len(c.Endpoints) == 0 {
 		return errors.New("empty endpoints")
 	}
@@ -266,6 +288,14 @@ func validateEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) error 
 		return fmt.Errorf("invalid #%d endpoint policy: %w", i, err)
 	}
 
+	if err := ValidateTLS(endpoint.TLS); err != nil {
+		return fmt.Errorf("invalid #%d endpoint tls: %w", i, err)
+	}
+
+	if err := ValidateAuth(endpoint.Auth); err != nil {
+		return fmt.Errorf("invalid #%d endpoint auth: %w", i, err)
+	}
+
 	key, err := ValidateEndpoint(endpoint.Host, endpoint.API)
 	if err != nil {
 		return fmt.Errorf("invalid #%d endpoint host: %q: %w", i, endpoint.Host, err)
@@ -295,7 +325,7 @@ func (e Endpoint) buildURI(port int, path string) string {
 	return uri.String()
 }
 
-func newTransport(endpoint Endpoint) *http.Transport {
+func newTransport(tlsCfg *TLS) (*http.Transport, error) {
 	// Clone the default transport instead of building a bare one: the latter
 	// silently drops HTTP/2, proxy settings, connection pooling and timeouts
 	// that Traefik relies on.
@@ -306,11 +336,13 @@ func newTransport(endpoint Endpoint) *http.Transport {
 	transport.MaxIdleConnsPerHost = 2
 	transport.IdleConnTimeout = 60 * time.Second
 
-	if endpoint.TLS != nil && endpoint.TLS.IgnoreInsecure {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402
+	cfg, err := buildTLSConfig(tlsCfg)
+	if err != nil {
+		return nil, err
 	}
+	transport.TLSClientConfig = cfg
 
-	return transport
+	return transport, nil
 }
 
 func redirectPolicy(maxRedirects int) func(*http.Request, []*http.Request) error {
@@ -342,7 +374,12 @@ func checkRedirect(maxRedirects int, req *http.Request, via []*http.Request) err
 	return nil
 }
 
-func probeEndpoint(ctx context.Context, cli *http.Client, endpoint Endpoint) error {
+func probeEndpoint(
+	ctx context.Context,
+	cli *http.Client,
+	endpoint Endpoint,
+	auth *requestAuth,
+) error {
 	for _, port := range []int{endpoint.API, endpoint.WEB} {
 		uri := endpoint.buildURI(port, defaultPath)
 
@@ -357,6 +394,9 @@ func probeEndpoint(ctx context.Context, cli *http.Client, endpoint Endpoint) err
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 		if err != nil {
 			return fmt.Errorf("could not prepare request(%s): %w", uri, err)
+		}
+		if auth != nil {
+			req.Header.Set(auth.name, auth.value)
 		}
 
 		var res *http.Response
@@ -395,7 +435,43 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 	allowed := c.middlewareTypes()
 	out := make([]*Client, 0, len(c.Endpoints))
 	for _, endpoint := range c.Endpoints {
-		transport := newTransport(endpoint)
+		tlsCfg := c.tlsFor(endpoint)
+		authCfg := c.authFor(endpoint)
+		// buildURI derives the scheme from the endpoint block: carry a global
+		// TLS configuration onto the per-endpoint copy so polling uses https.
+		if endpoint.TLS == nil && tlsCfg != nil {
+			endpoint.TLS = tlsCfg
+		}
+		if err := ValidateTLS(tlsCfg); err != nil {
+			return nil, fmt.Errorf("invalid tls for %s:%d: %w", endpoint.Host, endpoint.API, err)
+		}
+		auth, err := resolveAuth(authCfg)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"could not resolve auth for %s:%d: %w",
+				endpoint.Host,
+				endpoint.API,
+				err,
+			)
+		}
+		if tlsCfg.insecure() {
+			log.Printf(
+				"WARN: tls.insecureSkipVerify enabled for %s:%d; the response is not authenticated",
+				endpoint.Host,
+				endpoint.API,
+			)
+		}
+
+		transport, err := newTransport(tlsCfg)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"could not configure tls for %s:%d: %w",
+				endpoint.Host,
+				endpoint.API,
+				err,
+			)
+		}
+
 		cli := &http.Client{
 			Transport:     transport,
 			CheckRedirect: redirectPolicy(c.redirects()),
@@ -416,7 +492,7 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 		// leaves Traefik with no provider at all -- and because Traefik does not
 		// retry a provider that failed to start, every endpoint stays unrouted
 		// until Traefik itself is restarted.
-		if err := probeEndpoint(ctx, probe, endpoint); err != nil {
+		if err := probeEndpoint(ctx, probe, endpoint, auth); err != nil {
 			return nil, err
 		}
 
@@ -432,6 +508,7 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 			maxResponseBytes: c.responseBytes(),
 			passthrough:      allowed,
 			policy:           policy,
+			auth:             auth,
 		})
 	}
 

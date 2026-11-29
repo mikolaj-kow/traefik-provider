@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -406,6 +407,94 @@ func TestConfig_validateHardening(t *testing.T) {
 			tt.modify(cfg)
 
 			require.ErrorContains(t, cfg.validate(), tt.want)
+		})
+	}
+}
+
+func TestConfig_jsonDecodeTLSAuth(t *testing.T) {
+	pin := strings.Repeat("ab", 32)
+
+	raw := `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"tls":{"pinSha256":"` + pin + `","serverName":"leaf.local"},` +
+		`"auth":{"header":{"name":"X-Provider-Token","valueEnv":"S3_PUBLIC_TOKEN_ENV"}},` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":18082,"webPort":18082,` +
+		`"tls":{"caFile":"/tmp/opencode/tp-v2/ca.pem"},"auth":{"bearer":{"tokenEnv":"S3_LEAF_TOKEN"}}}]}`
+
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(raw), &cfg))
+	require.NoError(t, cfg.validate())
+	require.NotNil(t, cfg.Config.TLS)
+	require.Equal(t, pin, cfg.Config.TLS.PinSha256)
+	require.Equal(t, "leaf.local", cfg.Config.TLS.ServerName)
+	require.Equal(t, "X-Provider-Token", cfg.Config.Auth.Header.Name)
+	require.Equal(t, "S3_PUBLIC_TOKEN_ENV", cfg.Config.Auth.Header.ValueEnv)
+	require.Equal(t, "/tmp/opencode/tp-v2/ca.pem", cfg.Config.Endpoints[0].TLS.CAFile)
+	require.Equal(t, "S3_LEAF_TOKEN", cfg.Config.Endpoints[0].Auth.Bearer.TokenEnv)
+}
+
+func TestConfig_validateTLSAuth(t *testing.T) {
+	const marker = "S3_PUBLIC_SECRET_MARKER"
+
+	tests := []struct {
+		name   string
+		modify func(*Config)
+		want   string
+	}{
+		{
+			name:   "conflicting insecure aliases",
+			modify: func(c *Config) { c.TLS = &TLS{IgnoreInsecure: true, InsecureSkipVerify: true} },
+			want:   "ignoreInsecure conflicts",
+		},
+		{
+			name:   "bad pin",
+			modify: func(c *Config) { c.TLS = &TLS{PinSha256: "abc"} },
+			want:   "pinSha256",
+		},
+		{
+			name: "two auth methods",
+			modify: func(c *Config) {
+				c.Auth = &Auth{
+					Basic:  &Basic{Username: "u", Password: marker},
+					Bearer: &Bearer{Token: marker},
+				}
+			},
+			want: "only one of basic, bearer, header",
+		},
+		{
+			name:   "bad header name",
+			modify: func(c *Config) { c.Auth = &Auth{Header: &Header{Name: "X Bad", Value: marker}} },
+			want:   "invalid header name",
+		},
+		{
+			name: "endpoint tls invalid",
+			modify: func(c *Config) {
+				c.Endpoints[0].TLS = &TLS{Cert: marker}
+			},
+			want: "invalid #0 endpoint tls",
+		},
+		{
+			name: "endpoint auth invalid",
+			modify: func(c *Config) {
+				c.Endpoints[0].Auth = &Auth{
+					Header: &Header{Name: "X", Value: marker, ValueEnv: "ENV"},
+				}
+			},
+			want: "invalid #0 endpoint auth",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{
+				ConnTimeout:  "15s",
+				PollInterval: "5s",
+				Endpoints:    []Endpoint{{Host: "localhost", API: 8080, WEB: 80}},
+			}
+			tt.modify(cfg)
+
+			err := cfg.validate()
+			require.ErrorContains(t, err, tt.want)
+			require.NotContains(t, err.Error(), marker)
 		})
 	}
 }

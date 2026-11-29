@@ -10,8 +10,44 @@ import (
 
 // TLS is the public counterpart of internal.TLS. It is optional so existing
 // configurations (without a tls block) keep working unchanged.
+//
+//nolint:lll // The public tag pattern needs four keys on every field.
 type TLS struct {
-	IgnoreInsecure bool `json:"ignoreInsecure" yaml:"ignoreInsecure" toml:"ignoreInsecure" mapstructure:"ignoreInsecure"`
+	IgnoreInsecure     bool   `json:"ignoreInsecure"     yaml:"ignoreInsecure"     toml:"ignoreInsecure"     mapstructure:"ignoreInsecure"`
+	InsecureSkipVerify bool   `json:"insecureSkipVerify" yaml:"insecureSkipVerify" toml:"insecureSkipVerify" mapstructure:"insecureSkipVerify"`
+	PinSha256          string `json:"pinSha256"          yaml:"pinSha256"          toml:"pinSha256"          mapstructure:"pinSha256"`
+	CA                 string `json:"ca"                 yaml:"ca"                 toml:"ca"                 mapstructure:"ca"`
+	CAFile             string `json:"caFile"             yaml:"caFile"             toml:"caFile"             mapstructure:"caFile"`
+	ServerName         string `json:"serverName"         yaml:"serverName"         toml:"serverName"         mapstructure:"serverName"`
+	Cert               string `json:"cert"               yaml:"cert"               toml:"cert"               mapstructure:"cert"`
+	CertFile           string `json:"certFile"           yaml:"certFile"           toml:"certFile"           mapstructure:"certFile"`
+	CertEnv            string `json:"certEnv"            yaml:"certEnv"            toml:"certEnv"            mapstructure:"certEnv"`
+	Key                string `json:"key"                yaml:"key"                toml:"key"                mapstructure:"key"`
+	KeyFile            string `json:"keyFile"            yaml:"keyFile"            toml:"keyFile"            mapstructure:"keyFile"`
+	KeyEnv             string `json:"keyEnv"             yaml:"keyEnv"             toml:"keyEnv"             mapstructure:"keyEnv"`
+}
+
+type Basic struct {
+	Username    string `json:"username"    yaml:"username"    toml:"username"    mapstructure:"username"`
+	Password    string `json:"password"    yaml:"password"    toml:"password"    mapstructure:"password"`
+	PasswordEnv string `json:"passwordEnv" yaml:"passwordEnv" toml:"passwordEnv" mapstructure:"passwordEnv"`
+}
+
+type Bearer struct {
+	Token    string `json:"token"    yaml:"token"    toml:"token"    mapstructure:"token"`
+	TokenEnv string `json:"tokenEnv" yaml:"tokenEnv" toml:"tokenEnv" mapstructure:"tokenEnv"`
+}
+
+type Header struct {
+	Name     string `json:"name"     yaml:"name"     toml:"name"     mapstructure:"name"`
+	Value    string `json:"value"    yaml:"value"    toml:"value"    mapstructure:"value"`
+	ValueEnv string `json:"valueEnv" yaml:"valueEnv" toml:"valueEnv" mapstructure:"valueEnv"`
+}
+
+type Auth struct {
+	Basic  *Basic  `json:"basic"  yaml:"basic"  toml:"basic"  mapstructure:"basic"`
+	Bearer *Bearer `json:"bearer" yaml:"bearer" toml:"bearer" mapstructure:"bearer"`
+	Header *Header `json:"header" yaml:"header" toml:"header" mapstructure:"header"`
 }
 
 type Endpoint struct {
@@ -19,6 +55,7 @@ type Endpoint struct {
 	API    int     `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
 	WEB    int     `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
 	TLS    *TLS    `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
+	Auth   *Auth   `json:"auth"    yaml:"auth"    toml:"auth"    mapstructure:"auth"`
 	Policy *Policy `json:"policy"  yaml:"policy"  toml:"policy"  mapstructure:"policy"`
 }
 
@@ -44,6 +81,8 @@ type Config struct {
 	MaxRedirects           *int       `json:"maxRedirects"           yaml:"maxRedirects"           toml:"maxRedirects"           mapstructure:"maxRedirects"`
 	PassthroughMiddlewares []string   `json:"passthroughMiddlewares" yaml:"passthroughMiddlewares" toml:"passthroughMiddlewares" mapstructure:"passthroughMiddlewares"`
 	Policy                 *Policy    `json:"policy"                 yaml:"policy"                 toml:"policy"                 mapstructure:"policy"`
+	TLS                    *TLS       `json:"tls"                    yaml:"tls"                    toml:"tls"                    mapstructure:"tls"`
+	Auth                   *Auth      `json:"auth"                   yaml:"auth"                   toml:"auth"                   mapstructure:"auth"`
 	Endpoints              []Endpoint `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
 	TLSResolver            *string    `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
 
@@ -63,6 +102,18 @@ func (c *Config) applyOptionDefaults() error {
 	}
 
 	return internal.ValidateOptions(c.MaxResponseBytes, *c.MaxRedirects)
+}
+
+func (c *Config) validateTLSAndAuth() error {
+	if err := internal.ValidateTLS(convertTLS(c.TLS)); err != nil {
+		return fmt.Errorf("invalid tls: %w", err)
+	}
+
+	if err := internal.ValidateAuth(convertAuth(c.Auth)); err != nil {
+		return fmt.Errorf("invalid auth: %w", err)
+	}
+
+	return nil
 }
 
 func (c *Config) parseDurations() error {
@@ -109,6 +160,10 @@ func (c *Config) validate() error {
 		return fmt.Errorf("invalid policy: %w", err)
 	}
 
+	if err := c.validateTLSAndAuth(); err != nil {
+		return err
+	}
+
 	c.Config.MaxResponseBytes = c.MaxResponseBytes
 	c.Config.MaxRedirects = c.MaxRedirects
 	if len(c.PassthroughMiddlewares) > 0 {
@@ -134,10 +189,8 @@ func (c *Config) validate() error {
 			API:    endpoint.API,
 			WEB:    endpoint.WEB,
 			Policy: convertPolicy(endpoint.Policy),
-		}
-
-		if endpoint.TLS != nil {
-			internalEndpoint.TLS = &internal.TLS{IgnoreInsecure: endpoint.TLS.IgnoreInsecure}
+			TLS:    convertTLS(endpoint.TLS),
+			Auth:   convertAuth(endpoint.Auth),
 		}
 
 		c.Config.Endpoints = append(c.Config.Endpoints, internalEndpoint)
@@ -145,6 +198,12 @@ func (c *Config) validate() error {
 
 	if c.Policy != nil {
 		c.Config.Policy = convertPolicy(c.Policy)
+	}
+	if c.TLS != nil {
+		c.Config.TLS = convertTLS(c.TLS)
+	}
+	if c.Auth != nil {
+		c.Config.Auth = convertAuth(c.Auth)
 	}
 
 	if c.TLSResolver != nil {
@@ -182,6 +241,14 @@ func validatePublicEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) 
 		return fmt.Errorf("invalid #%d endpoint policy: %w", i, err)
 	}
 
+	if err := internal.ValidateTLS(convertTLS(endpoint.TLS)); err != nil {
+		return fmt.Errorf("invalid #%d endpoint tls: %w", i, err)
+	}
+
+	if err := internal.ValidateAuth(convertAuth(endpoint.Auth)); err != nil {
+		return fmt.Errorf("invalid #%d endpoint auth: %w", i, err)
+	}
+
 	if _, ok := seen[key]; ok {
 		return fmt.Errorf("duplicate #%d endpoint: %s:%d", i, endpoint.Host, endpoint.API)
 	}
@@ -204,4 +271,52 @@ func convertPolicy(p *Policy) *internal.Policy {
 		MaxPriority:        p.MaxPriority,
 		MaxRouters:         p.MaxRouters,
 	}
+}
+
+func convertTLS(t *TLS) *internal.TLS {
+	if t == nil {
+		return nil
+	}
+
+	return &internal.TLS{
+		IgnoreInsecure:     t.IgnoreInsecure,
+		InsecureSkipVerify: t.InsecureSkipVerify,
+		PinSha256:          t.PinSha256,
+		CA:                 t.CA,
+		CAFile:             t.CAFile,
+		ServerName:         t.ServerName,
+		Cert:               t.Cert,
+		CertFile:           t.CertFile,
+		CertEnv:            t.CertEnv,
+		Key:                t.Key,
+		KeyFile:            t.KeyFile,
+		KeyEnv:             t.KeyEnv,
+	}
+}
+
+func convertAuth(a *Auth) *internal.Auth {
+	if a == nil {
+		return nil
+	}
+
+	out := new(internal.Auth)
+	if a.Basic != nil {
+		out.Basic = &internal.Basic{
+			Username:    a.Basic.Username,
+			Password:    a.Basic.Password,
+			PasswordEnv: a.Basic.PasswordEnv,
+		}
+	}
+	if a.Bearer != nil {
+		out.Bearer = &internal.Bearer{Token: a.Bearer.Token, TokenEnv: a.Bearer.TokenEnv}
+	}
+	if a.Header != nil {
+		out.Header = &internal.Header{
+			Name:     a.Header.Name,
+			Value:    a.Header.Value,
+			ValueEnv: a.Header.ValueEnv,
+		}
+	}
+
+	return out
 }
