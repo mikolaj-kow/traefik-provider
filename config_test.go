@@ -149,6 +149,88 @@ func TestConfig_jsonDecodePassthrough(t *testing.T) {
 	require.Equal(t, internal.DefaultMiddlewareTypes(), defaults.Config.PassthroughMiddlewares)
 }
 
+func TestConfig_jsonDecodePolicy(t *testing.T) {
+	const explicit = `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"policy":{"mode":"enforce","allowedHosts":["*.example.com"],"allowedHostRegexp":["^a\\.example\\.com$"],` +
+		`"requireHost":false,"maxPriority":100,"maxRouters":50},` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(explicit), &cfg))
+	require.NoError(t, cfg.validate())
+	require.NotNil(t, cfg.Config.Policy)
+	require.Equal(t, "enforce", cfg.Config.Policy.Mode)
+	require.Equal(t, []string{"*.example.com"}, cfg.Config.Policy.AllowedHosts)
+	require.Equal(t, 100, cfg.Config.Policy.MaxPriority)
+	require.Equal(t, 50, cfg.Config.Policy.MaxRouters)
+	require.NotNil(t, cfg.Config.Policy.RequireHost)
+	require.False(t, *cfg.Config.Policy.RequireHost)
+
+	const perEndpoint = `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"policy":{"mode":"warn","allowedHosts":["*.example.com"]},` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80},` +
+		`{"host":"127.0.0.2","apiPort":8081,"webPort":80,"policy":{"mode":"off"}}]}`
+
+	var mixed Config
+	require.NoError(t, json.Unmarshal([]byte(perEndpoint), &mixed))
+	require.NoError(t, mixed.validate())
+	require.Equal(t, "warn", mixed.Config.Policy.Mode)
+	require.Nil(t, mixed.Config.Endpoints[0].Policy)
+	require.NotNil(t, mixed.Config.Endpoints[1].Policy)
+	require.Equal(t, "off", mixed.Config.Endpoints[1].Policy.Mode)
+}
+
+func TestConfig_validatePolicy(t *testing.T) {
+	tests := []struct {
+		name   string
+		modify func(*Config)
+		want   string
+	}{
+		{
+			name:   "unknown mode",
+			modify: func(c *Config) { c.Policy = &Policy{Mode: "bogus"} },
+			want:   "invalid policy: wrong policy mode",
+		},
+		{
+			name:   "negative priority",
+			modify: func(c *Config) { c.Policy = &Policy{MaxPriority: -5} },
+			want:   "wrong policy maxPriority",
+		},
+		{
+			name:   "bad host entry",
+			modify: func(c *Config) { c.Policy = &Policy{AllowedHosts: []string{"h i"}} },
+			want:   "invalid allowedHosts entry",
+		},
+		{
+			name:   "bad regexp",
+			modify: func(c *Config) { c.Policy = &Policy{AllowedHostRegexp: []string{"(x"}} },
+			want:   "invalid allowedHostRegexp",
+		},
+		{
+			name: "endpoint policy invalid",
+			modify: func(c *Config) {
+				c.Endpoints = []Endpoint{
+					{Host: "localhost", API: 8080, WEB: 80, Policy: &Policy{Mode: "nope"}},
+				}
+			},
+			want: "invalid #0 endpoint policy",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{
+				ConnTimeout:  "15s",
+				PollInterval: "5s",
+				Endpoints:    []Endpoint{{Host: "localhost", API: 8080, WEB: 80}},
+			}
+			tt.modify(cfg)
+
+			require.ErrorContains(t, cfg.validate(), tt.want)
+		})
+	}
+}
+
 func TestConfig_redirectBudget(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/rawdata" {

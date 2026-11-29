@@ -16,10 +16,11 @@ import (
 )
 
 type Endpoint struct {
-	Host string `json:"host"    yaml:"host"    toml:"host"    mapstructure:"host"`
-	API  int    `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
-	WEB  int    `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
-	TLS  *TLS   `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
+	Host   string  `json:"host"    yaml:"host"    toml:"host"    mapstructure:"host"`
+	API    int     `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
+	WEB    int     `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
+	TLS    *TLS    `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
+	Policy *Policy `json:"policy"  yaml:"policy"  toml:"policy"  mapstructure:"policy"`
 }
 
 type TLS struct {
@@ -33,6 +34,7 @@ type Config struct {
 	MaxResponseBytes       int           `json:"maxResponseBytes"       yaml:"maxResponseBytes"       toml:"maxResponseBytes"       mapstructure:"maxResponseBytes"`
 	MaxRedirects           *int          `json:"maxRedirects"           yaml:"maxRedirects"           toml:"maxRedirects"           mapstructure:"maxRedirects"`
 	PassthroughMiddlewares []string      `json:"passthroughMiddlewares" yaml:"passthroughMiddlewares" toml:"passthroughMiddlewares" mapstructure:"passthroughMiddlewares"`
+	Policy                 *Policy       `json:"policy"                 yaml:"policy"                 toml:"policy"                 mapstructure:"policy"`
 	Endpoints              []Endpoint    `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
 	TLSResolver            *string       `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
 }
@@ -131,6 +133,16 @@ func (c *Config) redirects() int {
 	return *c.MaxRedirects
 }
 
+// policyFor resolves the effective policy of an endpoint: the endpoint block
+// replaces the global one, it is not merged with it.
+func (c *Config) policyFor(endpoint Endpoint) *Policy {
+	if endpoint.Policy != nil {
+		return endpoint.Policy
+	}
+
+	return c.Policy
+}
+
 func (c *Config) middlewareTypes() map[string]struct{} {
 	types := c.PassthroughMiddlewares
 	if len(types) == 0 {
@@ -209,6 +221,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if err := ValidatePolicy(c.Policy); err != nil {
+		return err
+	}
+
 	if len(c.Endpoints) == 0 {
 		return errors.New("empty endpoints")
 	}
@@ -244,6 +260,10 @@ func validateEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) error 
 	}
 	if endpoint.WEB > 65535 {
 		return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
+	}
+
+	if err := ValidatePolicy(endpoint.Policy); err != nil {
+		return fmt.Errorf("invalid #%d endpoint policy: %w", i, err)
 	}
 
 	key, err := ValidateEndpoint(endpoint.Host, endpoint.API)
@@ -400,12 +420,18 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 			return nil, err
 		}
 
+		policy, err := copyPolicy(c.policyFor(endpoint))
+		if err != nil {
+			return nil, fmt.Errorf("invalid policy for %s:%d: %w", endpoint.Host, endpoint.API, err)
+		}
+
 		out = append(out, &Client{
 			Client:           cli,
 			endpoint:         endpoint,
 			resolver:         c.TLSResolver,
 			maxResponseBytes: c.responseBytes(),
 			passthrough:      allowed,
+			policy:           policy,
 		})
 	}
 

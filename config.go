@@ -15,10 +15,25 @@ type TLS struct {
 }
 
 type Endpoint struct {
-	Host string `json:"host"    yaml:"host"    toml:"host"    mapstructure:"host"`
-	API  int    `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
-	WEB  int    `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
-	TLS  *TLS   `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
+	Host   string  `json:"host"    yaml:"host"    toml:"host"    mapstructure:"host"`
+	API    int     `json:"apiPort" yaml:"apiPort" toml:"apiPort" mapstructure:"apiPort"`
+	WEB    int     `json:"webPort" yaml:"webPort" toml:"webPort" mapstructure:"webPort"`
+	TLS    *TLS    `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
+	Policy *Policy `json:"policy"  yaml:"policy"  toml:"policy"  mapstructure:"policy"`
+}
+
+// Policy is the public counterpart of internal.Policy. Without the block the
+// provider keeps its previous behaviour: everything from a leaf is published.
+//
+//nolint:lll // The public tag pattern needs four keys on every field.
+type Policy struct {
+	Mode               string   `json:"mode"               yaml:"mode"               toml:"mode"               mapstructure:"mode"`
+	AllowedHosts       []string `json:"allowedHosts"       yaml:"allowedHosts"       toml:"allowedHosts"       mapstructure:"allowedHosts"`
+	AllowedHostRegexp  []string `json:"allowedHostRegexp"  yaml:"allowedHostRegexp"  toml:"allowedHostRegexp"  mapstructure:"allowedHostRegexp"`
+	AllowedEntryPoints []string `json:"allowedEntryPoints" yaml:"allowedEntryPoints" toml:"allowedEntryPoints" mapstructure:"allowedEntryPoints"`
+	RequireHost        *bool    `json:"requireHost"        yaml:"requireHost"        toml:"requireHost"        mapstructure:"requireHost"`
+	MaxPriority        int      `json:"maxPriority"        yaml:"maxPriority"        toml:"maxPriority"        mapstructure:"maxPriority"`
+	MaxRouters         int      `json:"maxRouters"         yaml:"maxRouters"         toml:"maxRouters"         mapstructure:"maxRouters"`
 }
 
 //nolint:lll // The public tag pattern needs four keys on every field.
@@ -28,6 +43,7 @@ type Config struct {
 	MaxResponseBytes       int        `json:"maxResponseBytes"       yaml:"maxResponseBytes"       toml:"maxResponseBytes"       mapstructure:"maxResponseBytes"`
 	MaxRedirects           *int       `json:"maxRedirects"           yaml:"maxRedirects"           toml:"maxRedirects"           mapstructure:"maxRedirects"`
 	PassthroughMiddlewares []string   `json:"passthroughMiddlewares" yaml:"passthroughMiddlewares" toml:"passthroughMiddlewares" mapstructure:"passthroughMiddlewares"`
+	Policy                 *Policy    `json:"policy"                 yaml:"policy"                 toml:"policy"                 mapstructure:"policy"`
 	Endpoints              []Endpoint `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
 	TLSResolver            *string    `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
 
@@ -49,13 +65,7 @@ func (c *Config) applyOptionDefaults() error {
 	return internal.ValidateOptions(c.MaxResponseBytes, *c.MaxRedirects)
 }
 
-func (c *Config) validate() error {
-	if c == nil {
-		return errors.New("empty config")
-	}
-
-	c.Config = new(internal.Config)
-
+func (c *Config) parseDurations() error {
 	var err error
 	if c.Config.ConnTimeout, err = time.ParseDuration(c.ConnTimeout); err != nil {
 		return fmt.Errorf("wrong connection timeout(%q): %w", c.ConnTimeout, err)
@@ -73,12 +83,30 @@ func (c *Config) validate() error {
 		return fmt.Errorf("wrong poll interval(%q): too short", c.PollInterval)
 	}
 
-	if err = c.applyOptionDefaults(); err != nil {
+	return nil
+}
+
+func (c *Config) validate() error {
+	if c == nil {
+		return errors.New("empty config")
+	}
+
+	c.Config = new(internal.Config)
+
+	if err := c.parseDurations(); err != nil {
 		return err
 	}
 
-	if err = internal.ValidateMiddlewareTypes(c.PassthroughMiddlewares); err != nil {
+	if err := c.applyOptionDefaults(); err != nil {
 		return err
+	}
+
+	if err := internal.ValidateMiddlewareTypes(c.PassthroughMiddlewares); err != nil {
+		return err
+	}
+
+	if err := internal.ValidatePolicy(convertPolicy(c.Policy)); err != nil {
+		return fmt.Errorf("invalid policy: %w", err)
 	}
 
 	c.Config.MaxResponseBytes = c.MaxResponseBytes
@@ -97,14 +125,15 @@ func (c *Config) validate() error {
 
 	seen := make(map[string]struct{}, len(c.Endpoints))
 	for i, endpoint := range c.Endpoints {
-		if err = validatePublicEndpoint(i, endpoint, seen); err != nil {
+		if err := validatePublicEndpoint(i, endpoint, seen); err != nil {
 			return err
 		}
 
 		internalEndpoint := internal.Endpoint{
-			Host: endpoint.Host,
-			API:  endpoint.API,
-			WEB:  endpoint.WEB,
+			Host:   endpoint.Host,
+			API:    endpoint.API,
+			WEB:    endpoint.WEB,
+			Policy: convertPolicy(endpoint.Policy),
 		}
 
 		if endpoint.TLS != nil {
@@ -112,6 +141,10 @@ func (c *Config) validate() error {
 		}
 
 		c.Config.Endpoints = append(c.Config.Endpoints, internalEndpoint)
+	}
+
+	if c.Policy != nil {
+		c.Config.Policy = convertPolicy(c.Policy)
 	}
 
 	if c.TLSResolver != nil {
@@ -145,10 +178,30 @@ func validatePublicEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) 
 		return fmt.Errorf("invalid #%d endpoint host: %q: %w", i, endpoint.Host, err)
 	}
 
+	if err := internal.ValidatePolicy(convertPolicy(endpoint.Policy)); err != nil {
+		return fmt.Errorf("invalid #%d endpoint policy: %w", i, err)
+	}
+
 	if _, ok := seen[key]; ok {
 		return fmt.Errorf("duplicate #%d endpoint: %s:%d", i, endpoint.Host, endpoint.API)
 	}
 	seen[key] = struct{}{}
 
 	return nil
+}
+
+func convertPolicy(p *Policy) *internal.Policy {
+	if p == nil {
+		return nil
+	}
+
+	return &internal.Policy{
+		Mode:               p.Mode,
+		AllowedHosts:       p.AllowedHosts,
+		AllowedHostRegexp:  p.AllowedHostRegexp,
+		AllowedEntryPoints: p.AllowedEntryPoints,
+		RequireHost:        p.RequireHost,
+		MaxPriority:        p.MaxPriority,
+		MaxRouters:         p.MaxRouters,
+	}
 }

@@ -24,6 +24,7 @@ type Client struct {
 	resolver         *string
 	maxResponseBytes int
 	passthrough      map[string]struct{}
+	policy           *Policy
 }
 
 const (
@@ -36,6 +37,7 @@ var (
 	ErrEmptyResponse    = errors.New("received empty response")
 	ErrResponseTooLarge = errors.New("response body too large")
 	ErrRedirectRefused  = errors.New("redirect refused")
+	ErrPolicyRejected   = errors.New("snapshot rejected by policy")
 )
 
 func PrepareName(name, endpoint string) string {
@@ -328,6 +330,28 @@ func (c *Client) buildService(service *dynamic.Service) *dynamic.Service {
 	return &dynamic.Service{LoadBalancer: &dynamic.ServersLoadBalancer{Servers: servers}}
 }
 
+// rejectByPolicy logs and reports whether the router must be skipped. In warn
+// mode the reason is only logged and the router is still published.
+func (c *Client) rejectByPolicy(key string, item *dynamic.Router) bool {
+	reason := c.policy.rejectRouter(item)
+	if reason == "" {
+		return false
+	}
+
+	log.Printf("WARN: router %q rejected by policy: %s", key, reason)
+
+	return c.policy.mode() == policyEnforce
+}
+
+func routerKeys(res *dynamic.Configuration) []string {
+	keys := make([]string, 0, len(res.HTTP.Routers))
+	for key := range res.HTTP.Routers {
+		keys = append(keys, key)
+	}
+
+	return keys
+}
+
 func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configuration {
 	endpoint := c.Endpoint()
 
@@ -338,10 +362,7 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 
 	allowed := c.middlewareTypes()
 	redirectName := PrepareName("http2https", endpoint)
-	keys := make([]string, 0, len(res.HTTP.Routers))
-	for key := range res.HTTP.Routers {
-		keys = append(keys, key)
-	}
+	keys := routerKeys(res)
 	sort.Strings(keys)
 
 	winners := make(map[string]string, len(keys))
@@ -364,6 +385,10 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 			continue
 		}
 		winners[name] = key
+
+		if c.rejectByPolicy(key, item) {
+			continue
+		}
 
 		service, ok := res.HTTP.Services[key]
 		// genconf services may be weighted/mirroring/failover with no
@@ -428,9 +453,13 @@ func (c *Client) FetchRaw(ctx context.Context, out chan<- *dynamic.Configuration
 	if res, err = c.httpCall(ctx); err != nil {
 		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), err)
 	} else if res != nil && res.HTTP != nil && len(res.HTTP.Routers) > 0 && len(res.HTTP.Services) > 0 {
-		c.emit(ctx, out, c.prepareResponse(res))
+		if sizeErr := c.policy.snapshotRejected(c.Endpoint(), res); sizeErr != nil {
+			err = fmt.Errorf("(client:%q): %w", c.Endpoint(), sizeErr)
+		} else {
+			c.emit(ctx, out, c.prepareResponse(res))
 
-		return nil
+			return nil
+		}
 	}
 
 	c.emit(ctx, out, nil)
