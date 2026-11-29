@@ -135,6 +135,16 @@ func TestConfig_s4Validation(t *testing.T) {
 	require.ErrorContains(t, cfg.Validate(), "invalid secureEntryPoints entry")
 
 	cfg = base()
+	cfg.SecureEntryPoints = []string{"websecure"}
+	require.ErrorContains(t, cfg.Validate(), "secureEntryPoints requires tlsResolver")
+
+	resolver := "s4resolver"
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"websecure"}
+	cfg.TLSResolver = &resolver
+	require.NoError(t, cfg.Validate())
+
+	cfg = base()
 	cfg.StaleTimeout = -time.Second
 	require.ErrorContains(t, cfg.Validate(), "wrong stale timeout")
 
@@ -152,10 +162,12 @@ func TestPrepareClients_s4Options(t *testing.T) {
 	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
 	require.True(t, ok)
 
+	resolver := "s4resolver"
 	cfg := &Config{
 		ConnTimeout:       time.Second,
 		PollInterval:      time.Second,
 		StaleTimeout:      4 * time.Second,
+		TLSResolver:       &resolver,
 		SecureEntryPoints: []string{"websecure"},
 		Endpoints: []Endpoint{{
 			Host: addr.IP.String(), API: addr.Port, WEB: addr.Port,

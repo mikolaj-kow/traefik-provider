@@ -55,6 +55,43 @@ func TestFilterSecureEntryPoints(t *testing.T) {
 	}
 }
 
+// TestPrepareResponse_secureEntryPointsWithTwoSourcePoints documents the
+// reviewed INFO finding: the plain router keeps both source entry points,
+// while only the -secure twin is restricted to the configured TLS points.
+func TestPrepareResponse_secureEntryPointsWithTwoSourcePoints(t *testing.T) {
+	const key = "both@file"
+	res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+		Routers: map[string]*dynamic.Router{
+			key: {
+				Service:     key,
+				Rule:        "Host(`both.example.com`)",
+				EntryPoints: []string{"web", "websecure"},
+			},
+		},
+		Services: map[string]*dynamic.Service{
+			key: {LoadBalancer: &dynamic.ServersLoadBalancer{}},
+		},
+		Middlewares: make(map[string]*dynamic.Middleware),
+	}}
+
+	resolver := "s4resolver"
+	cli := nsClient("127.0.0.1", 8080)
+	cli.resolver = &resolver
+	cli.secureEntryPoints = []string{"websecure"}
+
+	out := cli.prepareResponse(res)
+	require.Len(t, out.HTTP.Routers, 2)
+
+	plain := out.HTTP.Routers["both-127_0_0_1__8080"]
+	secure := out.HTTP.Routers["both-127_0_0_1__8080-secure"]
+	require.NotNil(t, plain)
+	require.NotNil(t, secure)
+	require.Equal(t, []string{"web", "websecure"}, plain.EntryPoints)
+	require.Equal(t, []string{"websecure"}, secure.EntryPoints)
+	require.Equal(t, resolver, secure.TLS.CertResolver)
+	require.Contains(t, plain.Middlewares, "http2https-127_0_0_1__8080")
+}
+
 func TestPrepareResponse_skipsUnsupportedServiceWithReason(t *testing.T) {
 	const key = "weighted@file"
 	res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{

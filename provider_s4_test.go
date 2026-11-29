@@ -85,8 +85,8 @@ func TestProvider_panicInPollDoesNotSilenceProvider(t *testing.T) {
 	addr := serveRawData(t, "alpha")
 	logs := captureLogs(t)
 
-	panicProbeFired = false
-	t.Cleanup(func() { panicProbeFired = false })
+	e2ePanicProbeFired = false
+	t.Cleanup(func() { e2ePanicProbeFired = false })
 	t.Setenv("TP_S4_PANIC_PROBE", "1")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

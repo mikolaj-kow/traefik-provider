@@ -501,7 +501,7 @@ func TestConfig_validateTLSAuth(t *testing.T) {
 
 func TestConfig_s4Options(t *testing.T) {
 	const decoded = `{"connTimeout":"15s","pollInterval":"5s","staleTimeout":"7s",` +
-		`"secureEntryPoints":["websecure"],"endpoints":` +
+		`"tlsResolver":"s4resolver","secureEntryPoints":["websecure"],"endpoints":` +
 		`[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
 
 	var cfg Config
@@ -547,5 +547,15 @@ func TestConfig_s4OptionValidation(t *testing.T) {
 
 	cfg = base()
 	cfg.SecureEntryPoints = []string{"websecure"}
+	require.ErrorContains(t, cfg.validate(), "secureEntryPoints requires tlsResolver")
+
+	resolver := "s4resolver"
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"websecure"}
+	cfg.TLSResolver = &resolver
 	require.NoError(t, cfg.validate())
+
+	cfg = base()
+	cfg.TLSResolver = &resolver
+	require.NoError(t, cfg.validate(), "resolver alone stays optional")
 }

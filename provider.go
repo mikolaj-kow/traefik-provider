@@ -21,20 +21,20 @@ var (
 	// errProviderStopped is the benign cause installed by Stop(). Any earlier
 	// error or panic wins, so Stop() cannot mask a real failure.
 	errProviderStopped = errors.New("provider stopped") //nolint:gochecknoglobals
-	// panicProbeFired makes the E2E fault injection one-shot. It is only read
-	// when TP_S4_PANIC_PROBE is set; normal runs never enter this path.
-	panicProbeFired bool //nolint:gochecknoglobals
+	// e2ePanicProbeFired is a test-only seam: it makes the E2E fault injection
+	// one-shot. It is only read when TP_S4_PANIC_PROBE is exactly "1".
+	e2ePanicProbeFired bool //nolint:gochecknoglobals
 )
 
-// panicProbe injects one panic into the first poll cycle when the E2E harness
-// sets TP_S4_PANIC_PROBE. It is inert in production, carries no operator data
-// and exists solely so resilience can be verified end to end.
-func panicProbe() {
-	if panicProbeFired || os.Getenv("TP_S4_PANIC_PROBE") == "" {
+// e2ePanicProbe is a test-only seam kept for reproducible E2E proof that a
+// panic in one poll cannot silence the provider. It is inert unless the harness
+// sets TP_S4_PANIC_PROBE=1 exactly, and carries no operator data.
+func e2ePanicProbe() {
+	if e2ePanicProbeFired || os.Getenv("TP_S4_PANIC_PROBE") != "1" {
 		return
 	}
 
-	panicProbeFired = true
+	e2ePanicProbeFired = true
 	panic("E2E fault injection: panic in poll cycle")
 }
 
@@ -101,8 +101,11 @@ func fetchConfig(
 	budget time.Duration,
 ) (pollResult, error) {
 	result := pollResult{}
+	// The channel is deliberately NOT closed: on the anomalous re-panic path
+	// below the fetch goroutines may still be sending, and closing it here
+	// would turn their sends into a spurious "send on closed channel" panic.
+	// The aggregator counts messages instead of ranging over the channel.
 	merge := make(chan *dynamic.Configuration, len(clients))
-	defer close(merge)
 
 	// The aggregator lives on `top`, not on the fetch deadline: if the deadline
 	// and the aggregator shared a context, expiring the deadline could make the
@@ -250,7 +253,7 @@ func (p *Provider) pollCycle(top context.Context, out chan<- json.Marshaler) {
 		}
 	}()
 
-	panicProbe()
+	e2ePanicProbe()
 
 	result, err := fetchConfig(top, p.clients, p.config.ConnTimeout)
 	if err != nil {
@@ -284,15 +287,18 @@ func (p *Provider) applyFailSafe(result pollResult, payload *dynamic.JSONPayload
 	defer p.mu.Unlock()
 
 	switch {
-	case !result.complete && p.lastGood != nil:
-		log.Print("poll did not reach every endpoint; keeping last known configuration")
-		payload.Configuration = p.lastGood
 	case result.failed > 0 && p.config.StaleTimeout > 0:
+		// Must win over the generic incomplete-poll fallback. A panicking
+		// fetch makes complete=false; letting the fallback run here would
+		// resurrect routers whose staleTimeout already elapsed.
 		log.Printf(
 			"stale timeout elapsed for %d endpoint(s); publishing without them",
 			result.failed,
 		)
 		p.lastGood = result.config
+	case !result.complete && p.lastGood != nil:
+		log.Print("poll did not reach every endpoint; keeping last known configuration")
+		payload.Configuration = p.lastGood
 	case result.complete && result.stale > 0 && result.reached == 0:
 		p.lastGood = result.config
 	case result.complete && result.reached == 0 && p.lastGood != nil:

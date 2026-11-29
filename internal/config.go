@@ -218,8 +218,10 @@ func ValidateEndpoint(host string, port int) (string, error) {
 // ValidateSecureEntryPoints checks the optional list of TLS entry points. An
 // empty list keeps the previous behaviour: a -secure router on every entry
 // point the source router uses (and, for source routers without entry points,
-// on all of them).
-func ValidateSecureEntryPoints(points []string) error {
+// on all of them). A non-empty list needs a resolver: otherwise the plugin
+// would silently skip every -secure router and leave plain HTTP on the
+// requested entry point.
+func ValidateSecureEntryPoints(points []string, resolver *string) error {
 	const pattern = `^[A-Za-z0-9_-]+$`
 
 	valid := regexp.MustCompile(pattern)
@@ -227,6 +229,10 @@ func ValidateSecureEntryPoints(points []string) error {
 		if !valid.MatchString(point) {
 			return fmt.Errorf("invalid secureEntryPoints entry %q", point)
 		}
+	}
+
+	if len(points) > 0 && resolver == nil {
+		return errors.New("secureEntryPoints requires tlsResolver")
 	}
 
 	return nil
@@ -267,7 +273,7 @@ func (c *Config) Validate() error {
 		return err
 	}
 
-	if err := ValidateSecureEntryPoints(c.SecureEntryPoints); err != nil {
+	if err := ValidateSecureEntryPoints(c.SecureEntryPoints, c.TLSResolver); err != nil {
 		return err
 	}
 	if c.StaleTimeout < 0 || c.StaleTimeout > MaxStaleTimeout {

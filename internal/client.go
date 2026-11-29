@@ -609,6 +609,12 @@ func (c *Client) copyRouter(
 	// definitions copied as well (see passMiddlewares) or they would dangle.
 	// ruleSyntax is not representable: vendored genconf v0.5.2 (latest
 	// released) has no such field on dynamic.Router.
+	//
+	// The plain router keeps ALL source entry points, including a secure one.
+	// With secureEntryPoints that means the same rule/priority exists twice on
+	// that entry point (plain + -secure); this is deliberate: restricting the
+	// plain router would change existing installations and S2 already lets an
+	// operator restrict entry points explicitly.
 	router := &dynamic.Router{
 		Service:     name,
 		Rule:        item.Rule,
