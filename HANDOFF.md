@@ -3,7 +3,7 @@
 ## 1. Gdzie jest
 
 - **Fork lokalny:** `/home/harness/smartloft-meta/traefik-provider-fork`
-- **Branch:** `v0.3.1-swx.1`, HEAD `906ff43` (docs); kod gotowy do wdrożenia to `c0102d6`, **nie wdrożony** — §9/§11
+- **Branch:** `v0.3.1-swx.1`, HEAD `10aed91` (N1 + N3/N4); na produkcji działa `c0102d6` (wdrożone 01:40 UTC, §9/§11). Nowy kod **nie wdrożony** — §12.
 - **GitHub fork:** https://github.com/mikolaj-kow/traefik-provider (parent: `im-kulikov/traefik-provider`)
 - **Remote'y w forkach:**
   - `github` → `https://github.com/mikolaj-kow/traefik-provider.git`
@@ -122,4 +122,12 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - Na `tr-main` działa kod z `c0102d6` (rename + fail-safe + poprawka Yaegi). Backup i wynik weryfikacji w §9. Stary katalog źródłowy `smartloft/traefik-provider-fabric` oraz `backup-20261129-014011` zostawione na hoście do ewentualnego rollbacku.
 - **Rollback:** przywrócić `backup-20261129-014011/traefik.yml.template` + `docker-compose.yml` do `/opt/traefik-fabric/config/tr-main/`, `moduleName` z powrotem na `github.com/smartloft/traefik-provider-fabric`, stare źródła z `plugins-local-smartloft.tgz`, wyrenderować config przez `envsubst '$PVE_API_TOKEN $ACME_EMAIL'` z `/etc/traefik/env` i `docker compose up -d --force-recreate`.
 - Zmiana do obserwacji: przy chwilowej niedostępności *wszystkich* endpointów routery zostają (fail-safe) zamiast znikać — to zamierzone.
-- **Kolejka zaakceptowana przez ownera (jeszcze nie wdrożona):** N1 (przekazywanie `Priority`/`RuleSyntax`/middlewares/`EntryPoints`) oraz N3/N4 (IPv6 w `buildURI`, clone `DefaultTransport`, status HTTP w probe). Wymagają własnego przeglądu, testów E2E i osobnej zgody na ponowny restart.
+- **Kolejka zaakceptowana przez ownera (jeszcze nie wdrożona):** N1 oraz N3/N4 — zaimplementowane w §12, czekają na zgodę na ponowny restart.
+
+## 12. N1 + N3/N4 (zaakceptowane przez ownera, zaimplementowane, nie wdrożone)
+
+- `98d1bcc` **N1**: generowany router zachowuje `Priority` i `EntryPoints` ze źródła. Middleware'y są kopiowane razem z definicjami z `rawdata` i przywołane po nazwie bez sufiksu providera (`bao-lan-allowlist@file` → `bao-lan-allowlist@plugin-traefik-provider`); `@internal`, niezdefiniowane (foreign-provider) i duplikaty są pomijane, żeby nie wyłączyć routera. Router `-secure` dostaje `Priority` i middleware'y, ale nie `EntryPoints` (jak poprzednio). **`ruleSyntax` nie jest przekazywany** — vendored `github.com/traefik/genconf` v0.5.2 (najnowsze wydanie) nie ma tego pola w `dynamic.Router`; opisane w README.
+- `10aed91` **N3/N4**: porty walidowane `1..65535` (obie warstwy configu); `buildURI` używa `net.JoinHostPort` (IPv6 `::1` działa); przy `tls.ignoreInsecure` transport jest klonem `http.DefaultTransport` (HTTP/2, proxy, pooling zostają); probe oznaczają 5xx jako `endpoint unhealthy at startup (HTTP ...)` (4xx na `webPort` nadal OK) i nie nazywają pozostałych endpointów „unreachable" po wyczerpaniu wspólnego budżetu startowego.
+- Testy: `internal/passthrough_test.go`, rozszerzone `internal/config_test.go` i `config_test.go`; `go vet`, `go test -count=5 ./...` OK. E2E pod Yaegi (`/tmp/e2e-run.sh`, `/tmp/e2e-failsafe.sh`) przechodzi: routery publikują się, 0 timeoutów shutdownu, fail-safe 2× `keeping last known configuration`.
+- **Próba produkcyjna (tylko lokalnie):** jako atrapę podstawiono prawdziwy `rawdata` z `192.168.80.50:8080` (2 routery, 2 middleware'y). Wynik: `bao-...` ma `entryPoints=['web']`, `priority=10`, `middlewares=['bao-lan-allowlist@plugin-traefik-provider']`, `status=enabled`; definicja middleware'a jest w rawdata, 0 błędów, 0 timeoutów. Log: `/tmp/tp-e2e/prod-traefik.log`, dane `/tmp/tp-e2e/prod-rehearsal-after.json`.
+- **Wdrożenie:** wymaga ponownej zgody ownera (zmiana zachowania routingu). Kroki jak w §9, ale źródła z `10aed91`; static config się nie zmienia. Backup przed recreate obowiązkowy.
