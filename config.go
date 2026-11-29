@@ -1,11 +1,11 @@
-package traefik_provider_fabric
+package traefik_provider
 
 import (
 	"errors"
 	"fmt"
 	"time"
 
-	"github.com/smartloft/traefik-provider-fabric/internal"
+	"github.com/mikolaj-kow/traefik-provider/internal"
 )
 
 // TLS is the public counterpart of internal.TLS. It is optional so existing

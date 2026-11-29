@@ -66,7 +66,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 
 ## 7. Otwarte zadania dla następnej sesji
 
-1. **Decyzja ownera: wyrównać `moduleName` z nazwą forka?** Obecnie kod mówi `github.com/smartloft/traefik-provider-fabric`, a repo to `mikolaj-kow/traefik-provider`. Zmiana wymaga: rename modułu + package (`traefik_provider`), zmiany static configu na tr-main, skopiowania źródeł i restartu. **Nie zakładaj zgody.**
+1. ~~**Decyzja ownera: wyrównać `moduleName` z nazwą forka?**~~ **ROZSTRZYGNIĘTE 2026-11-29: TAK — wyrównano w kodzie.** Szczegóły i kroki wdrożenia w §9.
 2. E2E test odporności: dodać martwy endpoint do listy i potwierdzić log `endpoint unreachable at startup, will retry on next poll` oraz że zdrowe routery `@plugin` zostają w rawdata (potem cofnąć).
 3. `go test -race` — dociągnąć kompilator C albo uruchomić na hostcie deweloperskim.
 4. PR do upstreamu `im-kulikov/traefik-provider` (#9/#10 wciąż otwarte) — tylko na wyraźne żądanie.
@@ -79,3 +79,15 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - `config/tr-main/traefik.yml` w `traefik-fabric` bez świadomego restartu,
 - `main` w `newforge`,
 - tokenu OAuth / plików poświadczeń (czytać przez skrypt, nie wypisywać).
+
+## 9. Decyzja ownera z 2026-11-29 — wyrównanie nazwy (zrobione w kodzie, nie wdrożone)
+
+- **Zgoda ownera:** wyrównać `moduleName`/`package` z nazwą repo (`mikolaj-kow/traefik-provider`).
+- W kodzie: `go.mod` → `module github.com/mikolaj-kow/traefik-provider`; root `package traefik_provider`; importy wewnętrzne → `github.com/mikolaj-kow/traefik-provider/internal`; `.traefik.yml` (`import:`) i README zaktualizowane. `vendor/` bez zmian — nie zawiera ścieżki własnego modułu.
+- **Weryfikacja lokalna:** gofmt / `go vet ./...` / `go test ./...` OK.
+- **NIE WDROŻONE na hostach.** Wdrożenie wymaga świadomego restartu i backupu wg §4–5:
+  1. Skopiować całe źródła (**z `vendor/`**, bez `.git`) do `/opt/traefik-fabric/config/tr-main/plugins-local/src/github.com/mikolaj-kow/traefik-provider/` na 75.50.
+  2. W `config/tr-main/traefik.yml` zmienić `experimental.localPlugins.traefik-provider.moduleName` na `github.com/mikolaj-kow/traefik-provider`. Klucz `providers.plugin.traefik-provider` bez zmiany.
+  3. Backup static configu + compose, recreate `tr-main`, sprawdzić 38 routerów (4 `@plugin`), 0 błędów i brak `undefined: traefik_provider` w logach.
+  4. Stary katalog `.../github.com/smartloft/traefik-provider-fabric/` usunąć dopiero po potwierdzeniu działania.
+- Yaegi wyprowadza pakiet z ostatniego segmentu `moduleName` (`-` → `_`) → `traefik_provider`, zgodne z nowym `package`.

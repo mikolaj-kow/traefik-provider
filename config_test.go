@@ -1,4 +1,4 @@
-package traefik_provider_fabric
+package traefik_provider
 
 import (
 	"context"

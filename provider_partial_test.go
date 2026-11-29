@@ -1,4 +1,4 @@
-package traefik_provider_fabric
+package traefik_provider
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/traefik/genconf/dynamic"
 
-	"github.com/smartloft/traefik-provider-fabric/internal"
+	"github.com/mikolaj-kow/traefik-provider/internal"
 )
 
 // deadAddr binds a port and releases it immediately, so connections to it are
