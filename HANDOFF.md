@@ -3,7 +3,7 @@
 ## 1. Gdzie jest
 
 - **Fork lokalny:** `/home/harness/smartloft-meta/traefik-provider-fork`
-- **Branch:** `v0.3.1-swx.1`, HEAD `c0102d6` (kod gotowy do wdrożenia, ale **nie wdrożony** — §9/§11)
+- **Branch:** `v0.3.1-swx.1`, HEAD `906ff43` (docs); kod gotowy do wdrożenia to `c0102d6`, **nie wdrożony** — §9/§11
 - **GitHub fork:** https://github.com/mikolaj-kow/traefik-provider (parent: `im-kulikov/traefik-provider`)
 - **Remote'y w forkach:**
   - `github` → `https://github.com/mikolaj-kow/traefik-provider.git`
@@ -62,7 +62,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 ## 6. Testy — stan
 
 - `gofmt -l` (bez vendor) pusty, `go vet ./...` OK, `go test -count=10 ./...` OK.
-- **`go test -race -count=1 ./...` PRZESZEDŁ** — uruchomiony na `tr-ci.lan` w kontenerze `golang:1.24` (`CGO_ENABLED=1`, gcc 14.2.0), repo zamontowane `ro`; MD5 plików `.go` zgodne z lokalnym. Lokalnie `-race` nie działa (brak gcc).
+- **`go test -race -count=1 ./...` PRZESZEDŁ** — uruchomiony na `tr-ci.lan` w kontenerze `golang:1.24` (`CGO_ENABLED=1`, gcc 14.2.0), repo zamontowane `ro`; MD5 wszystkich 66 plików `.go` zgodne z lokalnym. Powtórzony na finalnej migawce `c0102d6` (poprawka Yaegi): `ok ... 1.938s` + `ok ... 1.302s`, `-count=1` bez cache. Lokalnie `-race` nie działa (brak gcc).
 - Repro Yaegi v1: przed `[gamma gamma gamma]`, po 5/5 × 3 unikalne wartości.
 - **E2E na prawdziwym Traefiku v3.7.19 (binarny release, lokalnie, bez dotykania produkcji) PRZESZEDŁ** na kodzie z `c0102d6`: router `whoami-127_0_0_1__18080@plugin-traefik-provider` publikuje się, martwy endpoint `19999` loguje `could not fetch`, **0 × `Timeout while stopping`**; scenariusz fail-safe (mock zabity po 3 s) → routery zostają, 2 × `keeping last known configuration`. Harness: `/tmp/e2e-run.sh`, `/tmp/e2e-failsafe.sh`; logi `/tmp/tp-e2e/work-repo-fix/`, `/tmp/tp-e2e/work-repo-fs-fix/`.
 - Wersja kontenerowa E2E na tym hoście zablokowana (brak uprawnień do dockera/cgroup); gotowy przepis w wiadomości sesji `ses_ddb378bfcffe3cmmbdnfcYR638`.
