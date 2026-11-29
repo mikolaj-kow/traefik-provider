@@ -106,7 +106,7 @@ func TestClient(t *testing.T) {
 			HTTP: &dynamic.HTTPConfiguration{
 				Routers: map[string]*dynamic.Router{
 					PrepareName(whoamiService, addr.String()): {
-						Middlewares: []string{"http2https"},
+						Middlewares: []string{PrepareName("http2https", addr.String())},
 						Service:     PrepareName(whoamiService, addr.String()),
 						Rule:        "Host(`whoami.example.com`)",
 						Priority:    21,
@@ -131,10 +131,12 @@ func TestClient(t *testing.T) {
 					},
 				},
 				Middlewares: map[string]*dynamic.Middleware{
-					"http2https": {RedirectScheme: &dynamic.RedirectScheme{
-						Scheme:    "https",
-						Permanent: true,
-					}},
+					PrepareName("http2https", addr.String()): {
+						RedirectScheme: &dynamic.RedirectScheme{
+							Scheme:    "https",
+							Permanent: true,
+						},
+					},
 				},
 			},
 		}, result)
@@ -191,7 +193,7 @@ func TestClient_tls(t *testing.T) {
 			HTTP: &dynamic.HTTPConfiguration{
 				Routers: map[string]*dynamic.Router{
 					PrepareName(whoamiService, addr.String()): {
-						Middlewares: []string{"http2https"},
+						Middlewares: []string{PrepareName("http2https", addr.String())},
 						Service:     PrepareName(whoamiService, addr.String()),
 						Rule:        "Host(`whoami.example.com`)",
 						Priority:    21,
@@ -216,10 +218,12 @@ func TestClient_tls(t *testing.T) {
 					},
 				},
 				Middlewares: map[string]*dynamic.Middleware{
-					"http2https": {RedirectScheme: &dynamic.RedirectScheme{
-						Scheme:    "https",
-						Permanent: true,
-					}},
+					PrepareName("http2https", addr.String()): {
+						RedirectScheme: &dynamic.RedirectScheme{
+							Scheme:    "https",
+							Permanent: true,
+						},
+					},
 				},
 			},
 		}, result)

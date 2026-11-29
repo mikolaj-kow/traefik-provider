@@ -44,14 +44,15 @@ func TestPrepareResponse_passthrough(t *testing.T) {
 	require.NotNil(t, out.HTTP)
 
 	name := PrepareName("app", cli.Endpoint())
+	mw := PrepareName("compress", cli.Endpoint())
 	router := out.HTTP.Routers[name]
 	require.NotNil(t, router)
 	require.Equal(t, 137, router.Priority)
 	require.Equal(t, []string{"web", "transit"}, router.EntryPoints)
-	require.Equal(t, []string{"compress"}, router.Middlewares)
+	require.Equal(t, []string{mw}, router.Middlewares)
 
-	require.NotNil(t, out.HTTP.Middlewares["compress"])
-	require.NotNil(t, out.HTTP.Middlewares["compress"].Compress)
+	require.NotNil(t, out.HTTP.Middlewares[mw])
+	require.NotNil(t, out.HTTP.Middlewares[mw].Compress)
 	require.NotContains(t, out.HTTP.Middlewares, "internal")
 	require.NotContains(t, out.HTTP.Middlewares, "foreign")
 }
@@ -86,12 +87,15 @@ func TestPrepareResponse_passthroughWithResolver(t *testing.T) {
 	require.NotNil(t, out.HTTP)
 
 	name := PrepareName("app", cli.Endpoint())
-	require.Equal(t, []string{"compress", "http2https"}, out.HTTP.Routers[name].Middlewares)
+	mw := PrepareName("compress", cli.Endpoint())
+	redirect := PrepareName("http2https", cli.Endpoint())
+	require.Equal(t, []string{mw, redirect}, out.HTTP.Routers[name].Middlewares)
 	require.Equal(t, 7, out.HTTP.Routers[name].Priority)
 
 	secure := out.HTTP.Routers[name+"-secure"]
 	require.NotNil(t, secure)
-	require.Equal(t, []string{"compress"}, secure.Middlewares)
+	require.Equal(t, []string{mw}, secure.Middlewares)
 	require.Equal(t, 7, secure.Priority)
 	require.Equal(t, resolver, secure.TLS.CertResolver)
+	require.NotNil(t, out.HTTP.Middlewares[redirect])
 }

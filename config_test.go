@@ -130,6 +130,25 @@ func TestConfig_jsonDecode(t *testing.T) {
 	require.Equal(t, internal.DefaultMaxRedirects, *defaults.Config.MaxRedirects)
 }
 
+func TestConfig_jsonDecodePassthrough(t *testing.T) {
+	const explicit = `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"passthroughMiddlewares":["ipAllowList","forwardAuth"],` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(explicit), &cfg))
+	require.NoError(t, cfg.validate())
+	require.Equal(t, []string{"ipAllowList", "forwardAuth"}, cfg.Config.PassthroughMiddlewares)
+
+	const absent = `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var defaults Config
+	require.NoError(t, json.Unmarshal([]byte(absent), &defaults))
+	require.NoError(t, defaults.validate())
+	require.Equal(t, internal.DefaultMiddlewareTypes(), defaults.Config.PassthroughMiddlewares)
+}
+
 func TestConfig_redirectBudget(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/rawdata" {
@@ -230,6 +249,16 @@ func TestConfig_validateHardening(t *testing.T) {
 			name:   "max response bytes 1024",
 			modify: func(c *Config) { c.MaxResponseBytes = 1024 },
 			want:   "wrong max response bytes: 1024",
+		},
+		{
+			name:   "unknown middleware type",
+			modify: func(c *Config) { c.PassthroughMiddlewares = []string{"bogus"} },
+			want:   "unknown middleware type",
+		},
+		{
+			name:   "duplicate middleware type",
+			modify: func(c *Config) { c.PassthroughMiddlewares = []string{"compress", "compress"} },
+			want:   "duplicate middleware type",
 		},
 		{
 			name:   "bad host slash",

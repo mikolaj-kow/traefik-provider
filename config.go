@@ -23,17 +23,31 @@ type Endpoint struct {
 
 //nolint:lll // The public tag pattern needs four keys on every field.
 type Config struct {
-	ConnTimeout      string     `json:"connTimeout"      yaml:"connTimeout"      toml:"connTimeout"      mapstructure:"connTimeout"`
-	PollInterval     string     `json:"pollInterval"     yaml:"pollInterval"     toml:"pollInterval"     mapstructure:"pollInterval"`
-	MaxResponseBytes int        `json:"maxResponseBytes" yaml:"maxResponseBytes" toml:"maxResponseBytes" mapstructure:"maxResponseBytes"`
-	MaxRedirects     *int       `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
-	Endpoints        []Endpoint `json:"endpoints"        yaml:"endpoints"        toml:"endpoints"        mapstructure:"endpoints"`
-	TLSResolver      *string    `json:"tlsResolver"      yaml:"tlsResolver"      toml:"tlsResolver"      mapstructure:"tlsResolver"`
+	ConnTimeout            string     `json:"connTimeout"            yaml:"connTimeout"            toml:"connTimeout"            mapstructure:"connTimeout"`
+	PollInterval           string     `json:"pollInterval"           yaml:"pollInterval"           toml:"pollInterval"           mapstructure:"pollInterval"`
+	MaxResponseBytes       int        `json:"maxResponseBytes"       yaml:"maxResponseBytes"       toml:"maxResponseBytes"       mapstructure:"maxResponseBytes"`
+	MaxRedirects           *int       `json:"maxRedirects"           yaml:"maxRedirects"           toml:"maxRedirects"           mapstructure:"maxRedirects"`
+	PassthroughMiddlewares []string   `json:"passthroughMiddlewares" yaml:"passthroughMiddlewares" toml:"passthroughMiddlewares" mapstructure:"passthroughMiddlewares"`
+	Endpoints              []Endpoint `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
+	TLSResolver            *string    `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
 
 	*internal.Config `mapstructure:"-"`
 }
 
 func CreateConfig() *Config { return new(Config) }
+
+func (c *Config) applyOptionDefaults() error {
+	if c.MaxResponseBytes == 0 {
+		c.MaxResponseBytes = internal.DefaultMaxResponseBytes
+	}
+
+	if c.MaxRedirects == nil {
+		redirects := internal.DefaultMaxRedirects
+		c.MaxRedirects = &redirects
+	}
+
+	return internal.ValidateOptions(c.MaxResponseBytes, *c.MaxRedirects)
+}
 
 func (c *Config) validate() error {
 	if c == nil {
@@ -59,20 +73,19 @@ func (c *Config) validate() error {
 		return fmt.Errorf("wrong poll interval(%q): too short", c.PollInterval)
 	}
 
-	if c.MaxResponseBytes == 0 {
-		c.MaxResponseBytes = internal.DefaultMaxResponseBytes
-	}
-	if c.MaxRedirects == nil {
-		redirects := internal.DefaultMaxRedirects
-		c.MaxRedirects = &redirects
+	if err = c.applyOptionDefaults(); err != nil {
+		return err
 	}
 
-	if err = internal.ValidateOptions(c.MaxResponseBytes, *c.MaxRedirects); err != nil {
+	if err = internal.ValidateMiddlewareTypes(c.PassthroughMiddlewares); err != nil {
 		return err
 	}
 
 	c.Config.MaxResponseBytes = c.MaxResponseBytes
 	c.Config.MaxRedirects = c.MaxRedirects
+	if len(c.PassthroughMiddlewares) > 0 {
+		c.Config.PassthroughMiddlewares = append([]string(nil), c.PassthroughMiddlewares...)
+	}
 
 	if len(c.Endpoints) == 0 {
 		return fmt.Errorf("empty endpoints: %d", len(c.Endpoints))

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -21,6 +23,7 @@ type Client struct {
 	endpoint         Endpoint
 	resolver         *string
 	maxResponseBytes int
+	passthrough      map[string]struct{}
 }
 
 const (
@@ -39,39 +42,211 @@ func PrepareName(name, endpoint string) string {
 	return fmt.Sprintf("%s-%s", name, strings.NewReplacer(".", "_", ":", "__").Replace(endpoint))
 }
 
-// passMiddlewares copies middleware definitions from the source rawdata into
-// the published configuration and rewrites references to their bare names, so
-// they resolve under this plugin's provider instead of dangling on the
-// destination. Internal and undefined (foreign-provider) middlewares are
-// skipped: referencing one would disable the whole router on the destination.
+// middlewareType reports the policy name of a middleware definition. genconf
+// v0.5.2 models each type as a distinct field of dynamic.Middleware.
+func middlewareType(mw *dynamic.Middleware) string {
+	if mw == nil {
+		return ""
+	}
+
+	checks := []struct {
+		name    string
+		present bool
+	}{
+		{"ipAllowList", mw.IPAllowList != nil},
+		{"ipWhiteList", mw.IPWhiteList != nil},
+		{"headers", mw.Headers != nil},
+		{"rateLimit", mw.RateLimit != nil},
+		{"circuitBreaker", mw.CircuitBreaker != nil},
+		{"inFlightReq", mw.InFlightReq != nil},
+		{"buffering", mw.Buffering != nil},
+		{"compress", mw.Compress != nil},
+		{"retry", mw.Retry != nil},
+		{"passTLSClientCert", mw.PassTLSClientCert != nil},
+		{"chain", mw.Chain != nil},
+		{"errors", mw.Errors != nil},
+		{"stripPrefix", mw.StripPrefix != nil},
+		{"stripPrefixRegex", mw.StripPrefixRegex != nil},
+		{"addPrefix", mw.AddPrefix != nil},
+		{"replacePath", mw.ReplacePath != nil},
+		{"replacePathRegex", mw.ReplacePathRegex != nil},
+		{"redirectRegex", mw.RedirectRegex != nil},
+		{"redirectScheme", mw.RedirectScheme != nil},
+		{"basicAuth", mw.BasicAuth != nil},
+		{"digestAuth", mw.DigestAuth != nil},
+		{"forwardAuth", mw.ForwardAuth != nil},
+		{"plugin", mw.Plugin != nil},
+		{"contentType", mw.ContentType != nil},
+	}
+
+	for _, check := range checks {
+		if check.present {
+			return check.name
+		}
+	}
+
+	return ""
+}
+
+func policyAllows(allowed map[string]struct{}, typ string) bool {
+	if _, ok := allowed[typ]; ok {
+		return true
+	}
+
+	// genconf uses one struct for both inFlightReq and maxConnection.
+	if typ == "inFlightReq" {
+		_, ok := allowed["maxConnection"]
+
+		return ok
+	}
+
+	return false
+}
+
+// copyMiddleware copies one source middleware under an endpoint-scoped name.
+// Chain members are resolved recursively with the same policy, so allowing a
+// chain never leaves references to middleware definitions that were not copied.
+func copyMiddleware(
+	res *dynamic.Configuration,
+	out *dynamic.Configuration,
+	ref, endpoint, router string,
+	allowed map[string]struct{},
+	visiting map[string]bool,
+) (string, bool) {
+	if ref == "" || strings.HasSuffix(ref, "@internal") {
+		return "", false
+	}
+
+	bare := strings.Split(ref, "@")[0]
+	if bare == "" || bare == "http2https" {
+		return "", false
+	}
+
+	def := res.HTTP.Middlewares[ref]
+	if def == nil {
+		return "", false
+	}
+
+	typ := middlewareType(def)
+	if !policyAllows(allowed, typ) {
+		log.Printf(
+			"WARN: middleware %q type %q skipped for router %q: not in passthroughMiddlewares",
+			ref,
+			typ,
+			router,
+		)
+
+		return "", false
+	}
+
+	name := PrepareName(bare, endpoint)
+	if out.HTTP.Middlewares[name] != nil {
+		return name, true
+	}
+	if visiting[ref] {
+		log.Printf("WARN: middleware chain cycle at %q for router %q", ref, router)
+
+		return "", false
+	}
+	visiting[ref] = true
+	defer delete(visiting, ref)
+
+	copied := def
+	switch typ {
+	case "chain":
+		chain := *def.Chain
+		chain.Middlewares = nil
+		for _, member := range def.Chain.Middlewares {
+			if memberName, ok := copyMiddleware(
+				res,
+				out,
+				member,
+				endpoint,
+				router,
+				allowed,
+				visiting,
+			); ok {
+				chain.Middlewares = append(chain.Middlewares, memberName)
+			}
+		}
+		if len(chain.Middlewares) == 0 {
+			return "", false
+		}
+
+		clone := *def
+		clone.Chain = &chain
+		copied = &clone
+	case "errors":
+		var ok bool
+		if copied, ok = copyErrors(res, def, ref, endpoint, router); !ok {
+			return "", false
+		}
+	}
+
+	out.HTTP.Middlewares[name] = copied
+
+	return name, true
+}
+
+// copyErrors rewrites the service reference of an error page so it resolves
+// under this plugin instead of dangling on the destination.
+func copyErrors(
+	res *dynamic.Configuration,
+	def *dynamic.Middleware,
+	ref, endpoint, router string,
+) (*dynamic.Middleware, bool) {
+	page := *def.Errors
+	if _, ok := res.HTTP.Services[page.Service]; !ok {
+		log.Printf(
+			"WARN: middleware %q errors service %q missing for router %q",
+			ref,
+			page.Service,
+			router,
+		)
+
+		return nil, false
+	}
+	page.Service = PrepareName(strings.Split(page.Service, "@")[0], endpoint)
+
+	clone := *def
+	clone.Errors = &page
+
+	return &clone, true
+}
+
+func (c *Client) middlewareTypes() map[string]struct{} {
+	if len(c.passthrough) > 0 {
+		return c.passthrough
+	}
+
+	allowed := make(map[string]struct{})
+	for _, typ := range DefaultMiddlewareTypes() {
+		allowed[typ] = struct{}{}
+	}
+
+	return allowed
+}
+
+// passMiddlewares copies allowed middleware definitions into the published
+// configuration under endpoint-scoped names and rewrites every reference.
 func passMiddlewares(
 	res *dynamic.Configuration,
 	out *dynamic.Configuration,
 	refs []string,
+	endpoint, router string,
+	allowed map[string]struct{},
 ) []string {
 	var names []string
 	seen := make(map[string]bool)
+	visiting := make(map[string]bool)
 
 	for _, ref := range refs {
-		if ref == "" || strings.HasSuffix(ref, "@internal") {
+		name, ok := copyMiddleware(res, out, ref, endpoint, router, allowed, visiting)
+		if !ok || seen[name] {
 			continue
 		}
-
-		bare := strings.Split(ref, "@")[0]
-		// Our own redirect middleware must stay ours.
-		if bare == "" || bare == "http2https" || seen[bare] {
-			continue
-		}
-
-		if res.HTTP == nil || res.HTTP.Middlewares[ref] == nil {
-			continue
-		}
-
-		if out.HTTP.Middlewares[bare] == nil {
-			out.HTTP.Middlewares[bare] = res.HTTP.Middlewares[ref]
-		}
-		seen[bare] = true
-		names = append(names, bare)
+		seen[name] = true
+		names = append(names, name)
 	}
 
 	return names
@@ -142,6 +317,17 @@ func (c *Client) httpCall(ctx context.Context) (*dynamic.Configuration, error) {
 	return &result, nil
 }
 
+func (c *Client) buildService(service *dynamic.Service) *dynamic.Service {
+	servers := make([]dynamic.Server, 0, len(service.LoadBalancer.Servers))
+	for range service.LoadBalancer.Servers {
+		servers = append(servers, dynamic.Server{
+			URL: c.endpoint.buildURI(c.endpoint.WEB, defaultPath),
+		})
+	}
+
+	return &dynamic.Service{LoadBalancer: &dynamic.ServersLoadBalancer{Servers: servers}}
+}
+
 func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configuration {
 	endpoint := c.Endpoint()
 
@@ -150,12 +336,34 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 		return &output
 	}
 
-	for key, item := range res.HTTP.Routers {
+	allowed := c.middlewareTypes()
+	redirectName := PrepareName("http2https", endpoint)
+	keys := make([]string, 0, len(res.HTTP.Routers))
+	for key := range res.HTTP.Routers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	winners := make(map[string]string, len(keys))
+	for _, key := range keys {
+		item := res.HTTP.Routers[key]
 		if item == nil || strings.HasSuffix(key, "@internal") {
 			continue
 		}
 
 		name := PrepareName(strings.Split(key, "@")[0], endpoint)
+		if winner, ok := winners[name]; ok {
+			log.Printf(
+				"WARN: router name collision: source keys %q and %q map to %q; keeping %q (smallest source key)",
+				winner,
+				key,
+				name,
+				winner,
+			)
+
+			continue
+		}
+		winners[name] = key
 
 		service, ok := res.HTTP.Services[key]
 		// genconf services may be weighted/mirroring/failover with no
@@ -184,25 +392,16 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 			Priority:    item.Priority,
 			EntryPoints: append([]string(nil), item.EntryPoints...),
 		}
-		passed := passMiddlewares(res, &output, item.Middlewares)
+		passed := passMiddlewares(res, &output, item.Middlewares, endpoint, key, allowed)
 		if len(passed) > 0 {
 			router.Middlewares = append(router.Middlewares, passed...)
 		}
 		output.HTTP.Routers[name] = router
 
-		var servers []dynamic.Server
-		for range service.LoadBalancer.Servers {
-			servers = append(servers, dynamic.Server{
-				URL: c.endpoint.buildURI(c.endpoint.WEB, defaultPath),
-			})
-		}
-
-		output.HTTP.Services[name] = &dynamic.Service{
-			LoadBalancer: &dynamic.ServersLoadBalancer{Servers: servers},
-		}
+		output.HTTP.Services[name] = c.buildService(service)
 
 		if c.resolver != nil {
-			router.Middlewares = append(router.Middlewares, "http2https")
+			router.Middlewares = append(router.Middlewares, redirectName)
 
 			secure := &dynamic.Router{
 				Service:  name,
@@ -215,7 +414,7 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 			}
 			output.HTTP.Routers[name+"-secure"] = secure
 
-			output.HTTP.Middlewares["http2https"] = &dynamic.Middleware{
+			output.HTTP.Middlewares[redirectName] = &dynamic.Middleware{
 				RedirectScheme: &dynamic.RedirectScheme{Scheme: "https", Permanent: true},
 			}
 		}

@@ -100,7 +100,9 @@ func TestProvider(t *testing.T) {
 				HTTP: &dynamic.HTTPConfiguration{
 					Routers: map[string]*dynamic.Router{
 						internal.PrepareName(whoamiService, addrOne.String()): {
-							Middlewares: []string{"http2https"},
+							Middlewares: []string{
+								internal.PrepareName("http2https", addrOne.String()),
+							},
 							Service:     internal.PrepareName(whoamiService, addrOne.String()),
 							Rule:        "Host(`whoami.example.com`)",
 							Priority:    21,
@@ -113,7 +115,9 @@ func TestProvider(t *testing.T) {
 							TLS:      &dynamic.RouterTLSConfig{CertResolver: resolver},
 						},
 						internal.PrepareName(testService, addrTwo.String()): {
-							Middlewares: []string{"http2https"},
+							Middlewares: []string{
+								internal.PrepareName("http2https", addrTwo.String()),
+							},
 							Service:     internal.PrepareName(testService, addrTwo.String()),
 							Rule:        "Host(`test.example.com`)",
 							Priority:    21,
@@ -147,10 +151,18 @@ func TestProvider(t *testing.T) {
 						},
 					},
 					Middlewares: map[string]*dynamic.Middleware{
-						"http2https": {RedirectScheme: &dynamic.RedirectScheme{
-							Scheme:    "https",
-							Permanent: true,
-						}},
+						internal.PrepareName("http2https", addrOne.String()): {
+							RedirectScheme: &dynamic.RedirectScheme{
+								Scheme:    "https",
+								Permanent: true,
+							},
+						},
+						internal.PrepareName("http2https", addrTwo.String()): {
+							RedirectScheme: &dynamic.RedirectScheme{
+								Scheme:    "https",
+								Permanent: true,
+							},
+						},
 					},
 				},
 			},

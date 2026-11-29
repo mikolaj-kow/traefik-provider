@@ -28,12 +28,13 @@ type TLS struct {
 
 //nolint:lll // The config tag pattern needs four keys on every field.
 type Config struct {
-	ConnTimeout      time.Duration `json:"connTimeout"      yaml:"connTimeout"      toml:"connTimeout"      mapstructure:"connTimeout"`
-	PollInterval     time.Duration `json:"pollInterval"     yaml:"pollInterval"     toml:"pollInterval"     mapstructure:"pollInterval"`
-	MaxResponseBytes int           `json:"maxResponseBytes" yaml:"maxResponseBytes" toml:"maxResponseBytes" mapstructure:"maxResponseBytes"`
-	MaxRedirects     *int          `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
-	Endpoints        []Endpoint    `json:"endpoints"        yaml:"endpoints"        toml:"endpoints"        mapstructure:"endpoints"`
-	TLSResolver      *string       `json:"tlsResolver"      yaml:"tlsResolver"      toml:"tlsResolver"      mapstructure:"tlsResolver"`
+	ConnTimeout            time.Duration `json:"connTimeout"            yaml:"connTimeout"            toml:"connTimeout"            mapstructure:"connTimeout"`
+	PollInterval           time.Duration `json:"pollInterval"           yaml:"pollInterval"           toml:"pollInterval"           mapstructure:"pollInterval"`
+	MaxResponseBytes       int           `json:"maxResponseBytes"       yaml:"maxResponseBytes"       toml:"maxResponseBytes"       mapstructure:"maxResponseBytes"`
+	MaxRedirects           *int          `json:"maxRedirects"           yaml:"maxRedirects"           toml:"maxRedirects"           mapstructure:"maxRedirects"`
+	PassthroughMiddlewares []string      `json:"passthroughMiddlewares" yaml:"passthroughMiddlewares" toml:"passthroughMiddlewares" mapstructure:"passthroughMiddlewares"`
+	Endpoints              []Endpoint    `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
+	TLSResolver            *string       `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
 }
 
 const (
@@ -53,6 +54,52 @@ const (
 	hostPattern = `^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.?$`
 )
 
+// DefaultMiddlewareTypes is the safe allow list used when the operator does
+// not set passthroughMiddlewares explicitly.
+func DefaultMiddlewareTypes() []string {
+	return []string{
+		"ipAllowList", "ipWhiteList", "headers", "rateLimit", "circuitBreaker",
+		"inFlightReq", "maxConnection", "buffering", "compress", "retry", "passTLSClientCert",
+	}
+}
+
+// knownMiddlewareTypes covers every middleware field representable in genconf.
+// Types outside the default allow list are blocked unless explicitly enabled.
+func knownMiddlewareTypes() map[string]struct{} {
+	all := append(DefaultMiddlewareTypes(),
+		"plugin", "basicAuth", "digestAuth", "forwardAuth", "chain", "errors",
+		"stripPrefix", "stripPrefixRegex", "addPrefix", "replacePath",
+		"replacePathRegex", "redirectRegex", "redirectScheme", "contentType",
+	)
+
+	seen := make(map[string]struct{}, len(all))
+	for _, typ := range all {
+		seen[typ] = struct{}{}
+	}
+
+	return seen
+}
+
+// ValidateMiddlewareTypes rejects typos and duplicates in an explicit policy:
+// silently ignoring an unknown type would give the operator a false sense of
+// what is allowed through.
+func ValidateMiddlewareTypes(types []string) error {
+	known := knownMiddlewareTypes()
+	seen := make(map[string]struct{}, len(types))
+
+	for _, typ := range types {
+		if _, ok := known[typ]; !ok {
+			return fmt.Errorf("unknown middleware type %q in passthroughMiddlewares", typ)
+		}
+		if _, ok := seen[typ]; ok {
+			return fmt.Errorf("duplicate middleware type %q in passthroughMiddlewares", typ)
+		}
+		seen[typ] = struct{}{}
+	}
+
+	return nil
+}
+
 func (c *Config) applyDefaults() {
 	if c.MaxResponseBytes == 0 {
 		c.MaxResponseBytes = DefaultMaxResponseBytes
@@ -61,6 +108,10 @@ func (c *Config) applyDefaults() {
 	if c.MaxRedirects == nil {
 		redirects := DefaultMaxRedirects
 		c.MaxRedirects = &redirects
+	}
+
+	if len(c.PassthroughMiddlewares) == 0 {
+		c.PassthroughMiddlewares = DefaultMiddlewareTypes()
 	}
 }
 
@@ -78,6 +129,20 @@ func (c *Config) redirects() int {
 	}
 
 	return *c.MaxRedirects
+}
+
+func (c *Config) middlewareTypes() map[string]struct{} {
+	types := c.PassthroughMiddlewares
+	if len(types) == 0 {
+		types = DefaultMiddlewareTypes()
+	}
+
+	allowed := make(map[string]struct{}, len(types))
+	for _, typ := range types {
+		allowed[typ] = struct{}{}
+	}
+
+	return allowed
 }
 
 // ValidateOptions checks the response limit and the redirect budget. An
@@ -137,6 +202,10 @@ func (c *Config) Validate() error {
 	}
 
 	if err := ValidateOptions(c.MaxResponseBytes, c.redirects()); err != nil {
+		return err
+	}
+
+	if err := ValidateMiddlewareTypes(c.PassthroughMiddlewares); err != nil {
 		return err
 	}
 
@@ -303,6 +372,7 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 	ctx, cancel := context.WithTimeout(top, c.ConnTimeout)
 	defer cancel()
 
+	allowed := c.middlewareTypes()
 	out := make([]*Client, 0, len(c.Endpoints))
 	for _, endpoint := range c.Endpoints {
 		transport := newTransport(endpoint)
@@ -335,6 +405,7 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 			endpoint:         endpoint,
 			resolver:         c.TLSResolver,
 			maxResponseBytes: c.responseBytes(),
+			passthrough:      allowed,
 		})
 	}
 
