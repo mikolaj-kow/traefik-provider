@@ -199,7 +199,9 @@ func (p *Provider) Provide(out chan<- json.Marshaler) error {
 					p.mu.Lock()
 					switch {
 					case !complete && p.lastGood != nil:
-						log.Print("poll did not reach every endpoint; keeping last known configuration")
+						log.Print(
+							"poll did not reach every endpoint; keeping last known configuration",
+						)
 						payload.Configuration = p.lastGood
 					case complete && reached == 0 && p.lastGood != nil:
 						log.Print("every endpoint failed; keeping last known configuration")

@@ -35,7 +35,11 @@ func PrepareName(name, endpoint string) string {
 // they resolve under this plugin's provider instead of dangling on the
 // destination. Internal and undefined (foreign-provider) middlewares are
 // skipped: referencing one would disable the whole router on the destination.
-func passMiddlewares(res *dynamic.Configuration, out *dynamic.Configuration, refs []string) []string {
+func passMiddlewares(
+	res *dynamic.Configuration,
+	out *dynamic.Configuration,
+	refs []string,
+) []string {
 	var names []string
 	seen := make(map[string]bool)
 
