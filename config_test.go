@@ -498,3 +498,54 @@ func TestConfig_validateTLSAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_s4Options(t *testing.T) {
+	const decoded = `{"connTimeout":"15s","pollInterval":"5s","staleTimeout":"7s",` +
+		`"secureEntryPoints":["websecure"],"endpoints":` +
+		`[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(decoded), &cfg))
+	require.NoError(t, cfg.validate())
+	require.Equal(t, 7*time.Second, cfg.Config.StaleTimeout)
+	require.Equal(t, []string{"websecure"}, cfg.Config.SecureEntryPoints)
+
+	const absent = `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var defaults Config
+	require.NoError(t, json.Unmarshal([]byte(absent), &defaults))
+	require.NoError(t, defaults.validate())
+	require.Zero(t, defaults.Config.StaleTimeout, "staleTimeout stays optional")
+	require.Empty(t, defaults.Config.SecureEntryPoints, "secureEntryPoints stays optional")
+}
+
+func TestConfig_s4OptionValidation(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			ConnTimeout:  "15s",
+			PollInterval: "5s",
+			Endpoints:    []Endpoint{{Host: "localhost", API: 8080, WEB: 80}},
+		}
+	}
+
+	cfg := base()
+	cfg.StaleTimeout = "bogus"
+	require.ErrorContains(t, cfg.validate(), "wrong stale timeout")
+
+	cfg = base()
+	cfg.StaleTimeout = "-1s"
+	require.ErrorContains(t, cfg.validate(), "wrong stale timeout")
+
+	cfg = base()
+	cfg.StaleTimeout = "25h"
+	require.ErrorContains(t, cfg.validate(), "wrong stale timeout")
+
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"web secure"}
+	require.ErrorContains(t, cfg.validate(), "invalid secureEntryPoints entry")
+
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"websecure"}
+	require.NoError(t, cfg.validate())
+}

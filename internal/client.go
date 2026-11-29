@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/traefik/genconf/dynamic"
 )
@@ -20,12 +22,108 @@ import (
 type Client struct {
 	*http.Client
 
-	endpoint         Endpoint
-	resolver         *string
-	maxResponseBytes int
-	passthrough      map[string]struct{}
-	policy           *Policy
-	auth             *requestAuth
+	endpoint          Endpoint
+	resolver          *string
+	maxResponseBytes  int
+	passthrough       map[string]struct{}
+	policy            *Policy
+	auth              *requestAuth
+	secureEntryPoints []string
+	staleTimeout      time.Duration
+
+	mu       sync.Mutex
+	stats    PollStats
+	lastGood *dynamic.Configuration
+	goodAt   time.Time
+}
+
+// PollStats describes one endpoint's contribution to a poll. It deliberately
+// holds only counts and fixed reason labels: router names and response data
+// (which may carry secrets) never reach the status line.
+type PollStats struct {
+	Fresh     bool
+	Stale     bool
+	Failed    bool
+	Published int
+	Skipped   map[string]int
+}
+
+func (s *PollStats) skip(reason string) {
+	if s.Skipped == nil {
+		s.Skipped = make(map[string]int)
+	}
+	s.Skipped[reason]++
+}
+
+func (c *Client) beginPoll() {
+	c.mu.Lock()
+	c.stats = PollStats{Skipped: make(map[string]int)}
+	c.mu.Unlock()
+}
+
+func (c *Client) finishPoll(stats PollStats) {
+	c.mu.Lock()
+	c.stats = stats
+	c.mu.Unlock()
+}
+
+// Stats returns a copy of the last poll's counters.
+func (c *Client) Stats() PollStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	stats := c.stats
+	if len(stats.Skipped) > 0 {
+		copied := make(map[string]int, len(stats.Skipped))
+		for reason, count := range stats.Skipped {
+			copied[reason] = count
+		}
+		stats.Skipped = copied
+	}
+
+	return stats
+}
+
+// remember keeps the last policy-approved snapshot for staleTimeout. A
+// snapshot rejected by the policy or obtained with a bad TLS pin never gets
+// here, so it cannot be resurrected later.
+func (c *Client) remember(cfg *dynamic.Configuration) {
+	if c.staleTimeout <= 0 {
+		return
+	}
+
+	c.mu.Lock()
+	c.lastGood = cfg
+	c.goodAt = time.Now()
+	c.mu.Unlock()
+}
+
+// staleSnapshot serves the last good snapshot only while it is younger than
+// staleTimeout. Once expired it is dropped, so routers disappear instead of
+// being kept alive forever.
+func (c *Client) staleSnapshot() (*dynamic.Configuration, bool) {
+	if c.staleTimeout <= 0 {
+		return nil, false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.lastGood == nil {
+		return nil, false
+	}
+	if time.Since(c.goodAt) >= c.staleTimeout {
+		log.Printf(
+			"WARN: endpoint %s stale snapshot expired after %s",
+			c.Endpoint(),
+			c.staleTimeout,
+		)
+		c.lastGood = nil
+
+		return nil, true
+	}
+
+	return c.lastGood, false
 }
 
 const (
@@ -362,14 +460,67 @@ func routerKeys(res *dynamic.Configuration) []string {
 	return keys
 }
 
-func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configuration {
-	endpoint := c.Endpoint()
+// serviceType names a service that cannot be copied to this provider. Only a
+// plain loadBalancer can be rewritten to point at the leaf's web port:
+// weighted/failover/mirroring reference other services that are not copied.
+func serviceType(service *dynamic.Service) string {
+	if service == nil {
+		return "missing"
+	}
+	switch {
+	case service.Weighted != nil:
+		return "weighted"
+	case service.Failover != nil:
+		return "failover"
+	case service.Mirroring != nil:
+		return "mirroring"
+	case service.LoadBalancer == nil:
+		return "unsupported"
+	default:
+		return ""
+	}
+}
 
+// filterSecureEntryPoints keeps the intersection of the source router's entry
+// points and the configured TLS entry points. An empty source means "all", as
+// in Traefik itself; an empty allow list means "no restriction" (old
+// behaviour), handled by the caller.
+func filterSecureEntryPoints(source, allowed []string) []string {
+	if len(allowed) == 0 {
+		return nil
+	}
+	if len(source) == 0 {
+		return append([]string(nil), allowed...)
+	}
+
+	out := make([]string, 0, len(source))
+	for _, point := range source {
+		for _, want := range allowed {
+			if point == want {
+				out = append(out, point)
+
+				break
+			}
+		}
+	}
+
+	return out
+}
+
+func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configuration {
+	return c.prepareResponseWithStats(res, nil)
+}
+
+func (c *Client) prepareResponseWithStats(
+	res *dynamic.Configuration,
+	stats *PollStats,
+) *dynamic.Configuration {
 	var output dynamic.Configuration
 	if res == nil || res.HTTP == nil {
 		return &output
 	}
 
+	endpoint := c.Endpoint()
 	allowed := c.middlewareTypes()
 	redirectName := PrepareName("http2https", endpoint)
 	keys := routerKeys(res)
@@ -391,91 +542,152 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 				name,
 				winner,
 			)
+			if stats != nil {
+				stats.skip("name collision")
+			}
 
 			continue
 		}
 		winners[name] = key
 
-		if c.rejectByPolicy(key, item) {
-			continue
-		}
+		c.copyRouter(res, &output, key, item, name, endpoint, redirectName, allowed, stats)
+	}
 
-		service, ok := res.HTTP.Services[key]
-		// genconf services may be weighted/mirroring/failover with no
-		// loadBalancer at all. Dereferencing it unconditionally panicked the
-		// whole Traefik process on such a router.
-		if !ok || service == nil || service.LoadBalancer == nil {
-			continue
-		}
-
-		if output.HTTP == nil {
-			output.HTTP = &dynamic.HTTPConfiguration{
-				Routers:     make(map[string]*dynamic.Router),
-				Services:    make(map[string]*dynamic.Service),
-				Middlewares: make(map[string]*dynamic.Middleware),
-			}
-		}
-
-		// N1: keep the router attributes that are meaningful on the destination
-		// too. EntryPoints and Priority are plain values; Middlewares need their
-		// definitions copied as well (see passMiddlewares) or they would dangle.
-		// ruleSyntax is not representable: vendored genconf v0.5.2 (latest
-		// released) has no such field on dynamic.Router.
-		router := &dynamic.Router{
-			Service:     name,
-			Rule:        item.Rule,
-			Priority:    item.Priority,
-			EntryPoints: append([]string(nil), item.EntryPoints...),
-		}
-		passed := passMiddlewares(res, &output, item.Middlewares, endpoint, key, allowed)
-		if len(passed) > 0 {
-			router.Middlewares = append(router.Middlewares, passed...)
-		}
-		output.HTTP.Routers[name] = router
-
-		output.HTTP.Services[name] = c.buildService(service)
-
-		if c.resolver != nil {
-			router.Middlewares = append(router.Middlewares, redirectName)
-
-			secure := &dynamic.Router{
-				Service:  name,
-				Rule:     item.Rule,
-				Priority: item.Priority,
-				TLS:      &dynamic.RouterTLSConfig{CertResolver: *c.resolver},
-			}
-			if len(passed) > 0 {
-				secure.Middlewares = append(secure.Middlewares, passed...)
-			}
-			output.HTTP.Routers[name+"-secure"] = secure
-
-			output.HTTP.Middlewares[redirectName] = &dynamic.Middleware{
-				RedirectScheme: &dynamic.RedirectScheme{Scheme: "https", Permanent: true},
-			}
-		}
+	if stats != nil && output.HTTP != nil {
+		stats.Published = len(output.HTTP.Routers)
 	}
 
 	return &output
 }
 
-func (c *Client) FetchRaw(ctx context.Context, out chan<- *dynamic.Configuration) (err error) {
-	var res *dynamic.Configuration
-	if res, err = c.httpCall(ctx); err != nil {
-		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), err)
-	} else if res != nil && res.HTTP != nil && len(res.HTTP.Routers) > 0 && len(res.HTTP.Services) > 0 {
-		if sizeErr := c.policy.snapshotRejected(c.Endpoint(), res); sizeErr != nil {
-			err = fmt.Errorf("(client:%q): %w", c.Endpoint(), sizeErr)
-		} else {
-			c.emit(ctx, out, c.prepareResponse(res))
+// copyRouter applies publication checks to one source router and copies it,
+// with its service, middleware chain and optional -secure twin, into output.
+func (c *Client) copyRouter(
+	res, output *dynamic.Configuration,
+	key string,
+	item *dynamic.Router,
+	name, endpoint, redirectName string,
+	allowed map[string]struct{},
+	stats *PollStats,
+) {
+	if c.rejectByPolicy(key, item) {
+		if stats != nil {
+			stats.skip("policy")
+		}
 
-			return nil
+		return
+	}
+
+	service := res.HTTP.Services[key]
+	// genconf services may be weighted/mirroring/failover with no loadBalancer
+	// at all. Dereferencing it unconditionally panicked the whole Traefik
+	// process on such a router.
+	if typ := serviceType(service); typ != "" {
+		log.Printf(
+			"WARN: router %q skipped: service %q type %q cannot be copied to this provider",
+			key,
+			key,
+			typ,
+		)
+		if stats != nil {
+			stats.skip(typ + " service")
+		}
+
+		return
+	}
+
+	if output.HTTP == nil {
+		output.HTTP = &dynamic.HTTPConfiguration{
+			Routers:     make(map[string]*dynamic.Router),
+			Services:    make(map[string]*dynamic.Service),
+			Middlewares: make(map[string]*dynamic.Middleware),
 		}
 	}
 
-	c.emit(ctx, out, nil)
-	if err == nil {
-		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), ErrEmptyResponse)
+	// N1: keep the router attributes that are meaningful on the destination
+	// too. EntryPoints and Priority are plain values; Middlewares need their
+	// definitions copied as well (see passMiddlewares) or they would dangle.
+	// ruleSyntax is not representable: vendored genconf v0.5.2 (latest
+	// released) has no such field on dynamic.Router.
+	router := &dynamic.Router{
+		Service:     name,
+		Rule:        item.Rule,
+		Priority:    item.Priority,
+		EntryPoints: append([]string(nil), item.EntryPoints...),
 	}
+	passed := passMiddlewares(res, output, item.Middlewares, endpoint, key, allowed)
+	if len(passed) > 0 {
+		router.Middlewares = append(router.Middlewares, passed...)
+	}
+	output.HTTP.Routers[name] = router
+	output.HTTP.Services[name] = c.buildService(service)
+
+	securePoints := filterSecureEntryPoints(item.EntryPoints, c.secureEntryPoints)
+	secureAllowed := len(c.secureEntryPoints) == 0 || len(securePoints) > 0
+	if c.resolver == nil || !secureAllowed {
+		return
+	}
+
+	router.Middlewares = append(router.Middlewares, redirectName)
+	secure := &dynamic.Router{
+		Service:  name,
+		Rule:     item.Rule,
+		Priority: item.Priority,
+		TLS:      &dynamic.RouterTLSConfig{CertResolver: *c.resolver},
+	}
+	if len(c.secureEntryPoints) > 0 {
+		secure.EntryPoints = securePoints
+	}
+	if len(passed) > 0 {
+		secure.Middlewares = append(secure.Middlewares, passed...)
+	}
+	output.HTTP.Routers[name+"-secure"] = secure
+	output.HTTP.Middlewares[redirectName] = &dynamic.Middleware{
+		RedirectScheme: &dynamic.RedirectScheme{Scheme: "https", Permanent: true},
+	}
+}
+
+func (c *Client) FetchRaw(ctx context.Context, out chan<- *dynamic.Configuration) error {
+	c.beginPoll()
+
+	res, err := c.httpCall(ctx)
+	if err != nil {
+		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), err)
+	} else if res == nil || res.HTTP == nil || len(res.HTTP.Routers) == 0 || len(res.HTTP.Services) == 0 {
+		// An empty rawdata is a valid answer, not an outage: it must not be
+		// papered over with a stale snapshot.
+		c.finishPoll(PollStats{Fresh: true})
+		c.emit(ctx, out, nil)
+
+		return fmt.Errorf("(client:%q): %w", c.Endpoint(), ErrEmptyResponse)
+	} else if sizeErr := c.policy.snapshotRejected(c.Endpoint(), res); sizeErr != nil {
+		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), sizeErr)
+	} else {
+		stats := PollStats{Fresh: true}
+		cfg := c.prepareResponseWithStats(res, &stats)
+		c.finishPoll(stats)
+		c.remember(cfg)
+		c.emit(ctx, out, cfg)
+
+		return nil
+	}
+
+	// Only real failures (transport, status, size, decode, policy) may use the
+	// last good snapshot. It was already policy-approved when it was stored,
+	// and it is discarded for good once staleTimeout has elapsed.
+	if cfg, _ := c.staleSnapshot(); cfg != nil {
+		stale := PollStats{Stale: true}
+		if cfg.HTTP != nil {
+			stale.Published = len(cfg.HTTP.Routers)
+		}
+		c.finishPoll(stale)
+		c.emit(ctx, out, cfg)
+
+		return nil
+	}
+
+	c.finishPoll(PollStats{Failed: true})
+	c.emit(ctx, out, nil)
 
 	return err
 }

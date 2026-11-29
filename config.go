@@ -85,6 +85,8 @@ type Config struct {
 	Auth                   *Auth      `json:"auth"                   yaml:"auth"                   toml:"auth"                   mapstructure:"auth"`
 	Endpoints              []Endpoint `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
 	TLSResolver            *string    `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
+	SecureEntryPoints      []string   `json:"secureEntryPoints"      yaml:"secureEntryPoints"      toml:"secureEntryPoints"      mapstructure:"secureEntryPoints"`
+	StaleTimeout           string     `json:"staleTimeout"           yaml:"staleTimeout"           toml:"staleTimeout"           mapstructure:"staleTimeout"`
 
 	*internal.Config `mapstructure:"-"`
 }
@@ -134,6 +136,12 @@ func (c *Config) parseDurations() error {
 		return fmt.Errorf("wrong poll interval(%q): too short", c.PollInterval)
 	}
 
+	if c.StaleTimeout != "" {
+		if c.Config.StaleTimeout, err = time.ParseDuration(c.StaleTimeout); err != nil {
+			return fmt.Errorf("wrong stale timeout(%q): %w", c.StaleTimeout, err)
+		}
+	}
+
 	return nil
 }
 
@@ -156,6 +164,10 @@ func (c *Config) validate() error {
 		return err
 	}
 
+	if err := internal.ValidateSecureEntryPoints(c.SecureEntryPoints); err != nil {
+		return err
+	}
+
 	if err := internal.ValidatePolicy(convertPolicy(c.Policy)); err != nil {
 		return fmt.Errorf("invalid policy: %w", err)
 	}
@@ -170,30 +182,8 @@ func (c *Config) validate() error {
 		c.Config.PassthroughMiddlewares = append([]string(nil), c.PassthroughMiddlewares...)
 	}
 
-	if len(c.Endpoints) == 0 {
-		return fmt.Errorf("empty endpoints: %d", len(c.Endpoints))
-	}
-
-	if len(c.Endpoints) > internal.MaxEndpoints {
-		return fmt.Errorf("too many endpoints: %d", len(c.Endpoints))
-	}
-
-	seen := make(map[string]struct{}, len(c.Endpoints))
-	for i, endpoint := range c.Endpoints {
-		if err := validatePublicEndpoint(i, endpoint, seen); err != nil {
-			return err
-		}
-
-		internalEndpoint := internal.Endpoint{
-			Host:   endpoint.Host,
-			API:    endpoint.API,
-			WEB:    endpoint.WEB,
-			Policy: convertPolicy(endpoint.Policy),
-			TLS:    convertTLS(endpoint.TLS),
-			Auth:   convertAuth(endpoint.Auth),
-		}
-
-		c.Config.Endpoints = append(c.Config.Endpoints, internalEndpoint)
+	if err := c.convertEndpoints(); err != nil {
+		return err
 	}
 
 	if c.Policy != nil {
@@ -209,8 +199,40 @@ func (c *Config) validate() error {
 	if c.TLSResolver != nil {
 		c.Config.TLSResolver = c.TLSResolver
 	}
+	if len(c.SecureEntryPoints) > 0 {
+		c.Config.SecureEntryPoints = append([]string(nil), c.SecureEntryPoints...)
+	}
 
 	return c.Validate()
+}
+
+// convertEndpoints validates the public endpoint list and copies it into the
+// internal configuration.
+func (c *Config) convertEndpoints() error {
+	if len(c.Endpoints) == 0 {
+		return fmt.Errorf("empty endpoints: %d", len(c.Endpoints))
+	}
+	if len(c.Endpoints) > internal.MaxEndpoints {
+		return fmt.Errorf("too many endpoints: %d", len(c.Endpoints))
+	}
+
+	seen := make(map[string]struct{}, len(c.Endpoints))
+	for i, endpoint := range c.Endpoints {
+		if err := validatePublicEndpoint(i, endpoint, seen); err != nil {
+			return err
+		}
+
+		c.Config.Endpoints = append(c.Config.Endpoints, internal.Endpoint{
+			Host:   endpoint.Host,
+			API:    endpoint.API,
+			WEB:    endpoint.WEB,
+			Policy: convertPolicy(endpoint.Policy),
+			TLS:    convertTLS(endpoint.TLS),
+			Auth:   convertAuth(endpoint.Auth),
+		})
+	}
+
+	return nil
 }
 
 func validatePublicEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) error {

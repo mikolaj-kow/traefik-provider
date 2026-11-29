@@ -91,7 +91,7 @@ func TestProvider(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("no response")
 	case result := <-out:
-		require.ErrorIs(t, p.Stop(), context.Canceled)
+		require.NoError(t, p.Stop(), "an ordinary stop is not an error")
 
 		spew.Dump(result)
 

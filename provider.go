@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,6 +16,27 @@ import (
 
 	"github.com/mikolaj-kow/traefik-provider/internal"
 )
+
+var (
+	// errProviderStopped is the benign cause installed by Stop(). Any earlier
+	// error or panic wins, so Stop() cannot mask a real failure.
+	errProviderStopped = errors.New("provider stopped") //nolint:gochecknoglobals
+	// panicProbeFired makes the E2E fault injection one-shot. It is only read
+	// when TP_S4_PANIC_PROBE is set; normal runs never enter this path.
+	panicProbeFired bool //nolint:gochecknoglobals
+)
+
+// panicProbe injects one panic into the first poll cycle when the E2E harness
+// sets TP_S4_PANIC_PROBE. It is inert in production, carries no operator data
+// and exists solely so resilience can be verified end to end.
+func panicProbe() {
+	if panicProbeFired || os.Getenv("TP_S4_PANIC_PROBE") == "" {
+		return
+	}
+
+	panicProbeFired = true
+	panic("E2E fault injection: panic in poll cycle")
+}
 
 type PluginProvider interface {
 	Init() error
@@ -49,13 +73,24 @@ func (p *Provider) Init() error {
 	return nil
 }
 
+// pollResult is one completed poll: the merged snapshot plus the counters used
+// for the single-line status report and for the fail-safe decisions.
+type pollResult struct {
+	config   *dynamic.Configuration
+	complete bool
+	reached  int
+	stale    int
+	failed   int
+}
+
 // fetchConfig collects one snapshot from every endpoint and merges them.
 //
 // It deliberately does not publish: the caller decides whether the snapshot is
 // safe to apply. `complete` reports that every endpoint delivered its message,
 // and `reached` counts endpoints that actually answered (an empty rawdata is a
 // valid answer), so "all hosts failed" can be told apart from "all hosts are
-// legitimately empty".
+// legitimately empty". `stale` counts snapshots served from the last good
+// cache, `failed` counts endpoints with no fresh and no cached answer.
 //
 // The per-endpoint deadline is `budget` (ConnTimeout), NOT PollInterval. A slow
 // endpoint can therefore time out and emit an empty contribution without
@@ -64,7 +99,8 @@ func fetchConfig(
 	top context.Context,
 	clients []*internal.Client,
 	budget time.Duration,
-) (*dynamic.Configuration, bool, int, error) {
+) (pollResult, error) {
+	result := pollResult{}
 	merge := make(chan *dynamic.Configuration, len(clients))
 	defer close(merge)
 
@@ -73,14 +109,21 @@ func fetchConfig(
 	// aggregator stop collecting before every endpoint had emitted (once the
 	// cause of the old partial-configuration bug).
 	run := newRunner(top)
+	// A panic before run.Wait() would leave the aggregator waiting for a
+	// message that never arrives. Cancel the runner, then re-panic so the poll
+	// cycle's recover can log it and continue with the next tick.
+	defer func() {
+		if rec := recover(); rec != nil {
+			run.Cancel(fmt.Errorf("panic in fetch: %v", rec))
+
+			panic(rec)
+		}
+	}()
+
 	fetchCtx, cancel := context.WithTimeout(top, budget)
 	defer cancel()
 
-	var (
-		mu      sync.Mutex
-		reached int
-	)
-
+	var mu sync.Mutex
 	for _, client := range clients {
 		// Capture the loop variable explicitly. Under Go 1.22+ `client` is
 		// already per-iteration, but Traefik executes plugins through Yaegi,
@@ -90,87 +133,85 @@ func fetchConfig(
 		cli := client
 
 		run.Go(func(ctx context.Context) error {
-			// Yaegi v1 needs the parameter named: an unnamed parameter gets
-			// no frame slot and the first argument overwrites cli.FetchRaw.
-			if err := cli.FetchRaw(fetchCtx, merge); err != nil {
-				// Deliberately logged and swallowed. Returning the error would
-				// cancel the context shared by every fetch in this poll, so a
-				// single unreachable endpoint would make the aggregator break
-				// out of its collect loop and publish a configuration missing
-				// the healthy endpoints' routers.
-				//
-				// An empty rawdata is an answer too: it means the endpoint is
-				// reachable but advertises nothing, which must still allow an
-				// empty configuration to be published.
-				if errors.Is(err, internal.ErrEmptyResponse) {
-					mu.Lock()
-					reached++
-					mu.Unlock()
-				} else {
-					log.Printf("could not fetch(client:%q): %s", cli.Endpoint(), err)
-				}
-			} else {
-				mu.Lock()
-				reached++
-				mu.Unlock()
+			// Yaegi needs the parameter named: an unnamed parameter gets no
+			// frame slot and the first argument overwrites cli.FetchRaw.
+			if err := cli.FetchRaw(fetchCtx, merge); err != nil &&
+				!errors.Is(err, internal.ErrEmptyResponse) {
+				log.Printf("could not fetch(client:%q): %s", cli.Endpoint(), err)
 			}
+
+			stats := cli.Stats()
+			mu.Lock()
+			if stats.Fresh {
+				result.reached++
+			}
+			if stats.Stale {
+				result.stale++
+			}
+			if stats.Failed {
+				result.failed++
+			}
+			mu.Unlock()
 
 			return nil
 		})
 	}
 
-	cfg := &dynamic.Configuration{}
-	complete := false
-
 	run.Go(func(ctx context.Context) error {
-		var cnt int
-	loop:
-		for {
-			if cnt == len(clients) {
-				complete = true
-				break loop
-			}
-
-			select {
-			case <-ctx.Done():
-				break loop
-			case msg := <-merge:
-				cnt++
-
-				if msg == nil || msg.HTTP == nil {
-					continue loop
-				}
-
-				if cfg.HTTP == nil {
-					cfg.HTTP = &dynamic.HTTPConfiguration{
-						Routers:     make(map[string]*dynamic.Router),
-						Services:    make(map[string]*dynamic.Service),
-						Middlewares: make(map[string]*dynamic.Middleware),
-					}
-				}
-
-				for key, item := range msg.HTTP.Routers {
-					cfg.HTTP.Routers[key] = item
-				}
-
-				for key, item := range msg.HTTP.Services {
-					cfg.HTTP.Services[key] = item
-				}
-
-				for key, item := range msg.HTTP.Middlewares {
-					cfg.HTTP.Middlewares[key] = item
-				}
-			}
-		}
+		result.config, result.complete = collectConfig(ctx, merge, len(clients))
 
 		return nil
 	})
 
 	if err := run.Wait(); err != nil && !errors.Is(err, context.Canceled) {
-		return cfg, complete, reached, err
+		return result, err
 	}
 
-	return cfg, complete, reached, nil
+	return result, nil
+}
+
+func collectConfig(
+	ctx context.Context,
+	merge <-chan *dynamic.Configuration,
+	count int,
+) (*dynamic.Configuration, bool) {
+	cfg := &dynamic.Configuration{}
+
+	for received := 0; received < count; {
+		select {
+		case <-ctx.Done():
+			return cfg, false
+		case msg := <-merge:
+			received++
+			mergeConfig(cfg, msg)
+		}
+	}
+
+	return cfg, true
+}
+
+func mergeConfig(cfg, msg *dynamic.Configuration) {
+	if msg == nil || msg.HTTP == nil {
+		return
+	}
+
+	if cfg.HTTP == nil {
+		cfg.HTTP = &dynamic.HTTPConfiguration{
+			Routers:     make(map[string]*dynamic.Router),
+			Services:    make(map[string]*dynamic.Service),
+			Middlewares: make(map[string]*dynamic.Middleware),
+		}
+	}
+
+	for key, item := range msg.HTTP.Routers {
+		cfg.HTTP.Routers[key] = item
+	}
+	for key, item := range msg.HTTP.Services {
+		cfg.HTTP.Services[key] = item
+	}
+	for key, item := range msg.HTTP.Middlewares {
+		cfg.HTTP.Middlewares[key] = item
+	}
 }
 
 func (p *Provider) Provide(out chan<- json.Marshaler) error {
@@ -184,44 +225,7 @@ func (p *Provider) Provide(out chan<- json.Marshaler) error {
 				case <-top.Done():
 					return nil
 				case <-tick.C:
-					cfg, complete, reached, err := fetchConfig(top, p.clients, p.config.ConnTimeout)
-					if err != nil {
-						log.Print(err)
-					}
-
-					if cfg == nil {
-						tick.Reset(p.config.PollInterval)
-
-						continue
-					}
-
-					payload := dynamic.JSONPayload{Configuration: cfg}
-					p.mu.Lock()
-					switch {
-					case !complete && p.lastGood != nil:
-						log.Print(
-							"poll did not reach every endpoint; keeping last known configuration",
-						)
-						payload.Configuration = p.lastGood
-					case complete && reached == 0 && p.lastGood != nil:
-						log.Print("every endpoint failed; keeping last known configuration")
-						payload.Configuration = p.lastGood
-					case complete:
-						p.lastGood = cfg
-					default:
-						log.Print("first poll incomplete; publishing whatever was collected")
-					}
-					p.mu.Unlock()
-
-					// Yaegi v1's reflect.Select rejects a named interpreted
-					// struct on an interface channel; hold it as json.Marshaler.
-					var marshaler json.Marshaler = payload
-					select {
-					case out <- marshaler:
-					case <-top.Done():
-						return nil
-					}
-
+					p.pollCycle(top, out)
 					tick.Reset(p.config.PollInterval)
 				}
 			}
@@ -231,8 +235,143 @@ func (p *Provider) Provide(out chan<- json.Marshaler) error {
 	return nil
 }
 
-func (p *Provider) Stop() error {
-	p.routine.Cancel(nil)
+// pollCycle runs exactly one poll. The recover is here, around the cycle and
+// not around the whole loop: a panic must not cancel the routine and silence
+// the provider until Traefik is restarted. The timer is always reset by the
+// caller, so the next tick publishes normally.
+func (p *Provider) pollCycle(top context.Context, out chan<- json.Marshaler) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf(
+				"ERROR: panic in poll cycle (%d endpoints): %v; retrying on next tick",
+				len(p.clients),
+				rec,
+			)
+		}
+	}()
 
-	return p.routine.Wait()
+	panicProbe()
+
+	result, err := fetchConfig(top, p.clients, p.config.ConnTimeout)
+	if err != nil {
+		log.Print(err)
+	}
+	if result.config == nil {
+		return
+	}
+
+	payload := dynamic.JSONPayload{Configuration: result.config}
+	p.applyFailSafe(result, &payload)
+	p.logStatus(result, payload.Configuration)
+
+	// Yaegi's reflect.Select rejects an interpreted struct on an interface
+	// channel; hold the payload as json.Marshaler before the select.
+	var marshaler json.Marshaler = payload
+	if p.config.StaleTimeout > 0 && emptyPublication(payload.Configuration) {
+		marshaler = withdrawal{}
+	}
+	select {
+	case out <- marshaler:
+	case <-top.Done():
+	}
+}
+
+// applyFailSafe decides whether the collected snapshot may be published.
+// staleTimeout replaces the unlimited fallback for endpoints whose grace
+// period elapsed: their routers are dropped instead of being resurrected.
+func (p *Provider) applyFailSafe(result pollResult, payload *dynamic.JSONPayload) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	switch {
+	case !result.complete && p.lastGood != nil:
+		log.Print("poll did not reach every endpoint; keeping last known configuration")
+		payload.Configuration = p.lastGood
+	case result.failed > 0 && p.config.StaleTimeout > 0:
+		log.Printf(
+			"stale timeout elapsed for %d endpoint(s); publishing without them",
+			result.failed,
+		)
+		p.lastGood = result.config
+	case result.complete && result.stale > 0 && result.reached == 0:
+		p.lastGood = result.config
+	case result.complete && result.reached == 0 && p.lastGood != nil:
+		log.Print("every endpoint failed; keeping last known configuration")
+		payload.Configuration = p.lastGood
+	case result.complete:
+		p.lastGood = result.config
+	default:
+		log.Print("first poll incomplete; publishing whatever was collected")
+	}
+}
+
+// emptyPublication reports a snapshot with nothing to publish.
+func emptyPublication(cfg *dynamic.Configuration) bool {
+	if cfg == nil || cfg.HTTP == nil {
+		return true
+	}
+
+	return len(cfg.HTTP.Routers) == 0 && len(cfg.HTTP.Services) == 0 &&
+		len(cfg.HTTP.Middlewares) == 0
+}
+
+// withdrawal is a JSON payload with explicit empty HTTP maps. genconf's
+// `omitempty` tags drop empty maps, and Traefik skips a configuration whose
+// maps are all nil, so a plain empty JSONPayload would leave expired routers
+// in place forever. Non-nil empty maps make Traefik withdraw them.
+type withdrawal struct{}
+
+func (withdrawal) MarshalJSON() ([]byte, error) {
+	return []byte(`{"http":{"routers":{},"services":{},"middlewares":{}}}`), nil
+}
+
+// logStatus emits one line per poll. Only counts and fixed skip labels are
+// logged; router names, response bodies and any auth/TLS values are not.
+func (p *Provider) logStatus(result pollResult, cfg *dynamic.Configuration) {
+	skipped := make(map[string]int)
+	for _, cli := range p.clients {
+		for reason, count := range cli.Stats().Skipped {
+			skipped[reason] += count
+		}
+	}
+
+	labels := make([]string, 0, len(skipped))
+	for reason := range skipped {
+		labels = append(labels, reason)
+	}
+	sort.Strings(labels)
+
+	parts := make([]string, 0, len(labels))
+	for _, reason := range labels {
+		parts = append(parts, fmt.Sprintf("%s=%d", reason, skipped[reason]))
+	}
+
+	published := 0
+	if cfg != nil && cfg.HTTP != nil {
+		published = len(cfg.HTTP.Routers)
+	}
+
+	// Traefik maps a plugin's stdout to DEBUG and its stderr (stdlib log) to
+	// ERROR, so a routine status line must not go through log.Printf.
+	_, _ = fmt.Fprintf(
+		os.Stdout,
+		"poll: endpoints %d/%d reached (stale %d, failed %d), routers %d published, skipped [%s]\n",
+		result.reached,
+		len(p.clients),
+		result.stale,
+		result.failed,
+		published,
+		strings.Join(parts, ", "),
+	)
+}
+
+func (p *Provider) Stop() error {
+	p.routine.Cancel(errProviderStopped)
+
+	err := p.routine.Wait()
+	if errors.Is(err, errProviderStopped) {
+		return nil
+	}
+
+	return err
 }

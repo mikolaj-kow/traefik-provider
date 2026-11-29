@@ -35,6 +35,8 @@ type Config struct {
 	Auth                   *Auth         `json:"auth"                   yaml:"auth"                   toml:"auth"                   mapstructure:"auth"`
 	Endpoints              []Endpoint    `json:"endpoints"              yaml:"endpoints"              toml:"endpoints"              mapstructure:"endpoints"`
 	TLSResolver            *string       `json:"tlsResolver"            yaml:"tlsResolver"            toml:"tlsResolver"            mapstructure:"tlsResolver"`
+	SecureEntryPoints      []string      `json:"secureEntryPoints"      yaml:"secureEntryPoints"      toml:"secureEntryPoints"      mapstructure:"secureEntryPoints"`
+	StaleTimeout           time.Duration `json:"staleTimeout"           yaml:"staleTimeout"           toml:"staleTimeout"           mapstructure:"staleTimeout"`
 }
 
 const (
@@ -48,6 +50,7 @@ const (
 	MaxEndpoints            = 64
 	MinConnTimeout          = 100 * time.Millisecond
 	MinPollInterval         = time.Second
+	MaxStaleTimeout         = 24 * time.Hour
 
 	// hostPattern accepts letters, digits, dots and hyphens, with no leading
 	// or trailing hyphen and an optional trailing dot.
@@ -212,6 +215,23 @@ func ValidateEndpoint(host string, port int) (string, error) {
 	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(port)), nil
 }
 
+// ValidateSecureEntryPoints checks the optional list of TLS entry points. An
+// empty list keeps the previous behaviour: a -secure router on every entry
+// point the source router uses (and, for source routers without entry points,
+// on all of them).
+func ValidateSecureEntryPoints(points []string) error {
+	const pattern = `^[A-Za-z0-9_-]+$`
+
+	valid := regexp.MustCompile(pattern)
+	for _, point := range points {
+		if !valid.MatchString(point) {
+			return fmt.Errorf("invalid secureEntryPoints entry %q", point)
+		}
+	}
+
+	return nil
+}
+
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("empty config")
@@ -245,6 +265,13 @@ func (c *Config) Validate() error {
 
 	if err := ValidateAuth(c.Auth); err != nil {
 		return err
+	}
+
+	if err := ValidateSecureEntryPoints(c.SecureEntryPoints); err != nil {
+		return err
+	}
+	if c.StaleTimeout < 0 || c.StaleTimeout > MaxStaleTimeout {
+		return fmt.Errorf("wrong stale timeout: %s", c.StaleTimeout)
 	}
 
 	if len(c.Endpoints) == 0 {
@@ -502,13 +529,15 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 		}
 
 		out = append(out, &Client{
-			Client:           cli,
-			endpoint:         endpoint,
-			resolver:         c.TLSResolver,
-			maxResponseBytes: c.responseBytes(),
-			passthrough:      allowed,
-			policy:           policy,
-			auth:             auth,
+			Client:            cli,
+			endpoint:          endpoint,
+			resolver:          c.TLSResolver,
+			maxResponseBytes:  c.responseBytes(),
+			passthrough:       allowed,
+			policy:            policy,
+			auth:              auth,
+			secureEntryPoints: append([]string(nil), c.SecureEntryPoints...),
+			staleTimeout:      c.StaleTimeout,
 		})
 	}
 

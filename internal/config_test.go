@@ -115,3 +115,56 @@ func TestPrepareClients_clonesDefaultTransport(t *testing.T) {
 	require.Greater(t, transport.IdleConnTimeout, time.Duration(0))
 	require.True(t, transport.ForceAttemptHTTP2)
 }
+
+func TestConfig_s4Validation(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			ConnTimeout:  time.Second,
+			PollInterval: time.Second,
+			Endpoints:    []Endpoint{{Host: "127.0.0.1", API: 1, WEB: 1}},
+		}
+	}
+
+	cfg := base()
+	require.NoError(t, cfg.Validate())
+	require.Zero(t, cfg.StaleTimeout)
+	require.Empty(t, cfg.SecureEntryPoints)
+
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"bad name"}
+	require.ErrorContains(t, cfg.Validate(), "invalid secureEntryPoints entry")
+
+	cfg = base()
+	cfg.StaleTimeout = -time.Second
+	require.ErrorContains(t, cfg.Validate(), "wrong stale timeout")
+
+	cfg = base()
+	cfg.StaleTimeout = MaxStaleTimeout + time.Second
+	require.ErrorContains(t, cfg.Validate(), "wrong stale timeout")
+}
+
+func TestPrepareClients_s4Options(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+
+	cfg := &Config{
+		ConnTimeout:       time.Second,
+		PollInterval:      time.Second,
+		StaleTimeout:      4 * time.Second,
+		SecureEntryPoints: []string{"websecure"},
+		Endpoints: []Endpoint{{
+			Host: addr.IP.String(), API: addr.Port, WEB: addr.Port,
+		}},
+	}
+
+	clients, err := cfg.PrepareClients(context.Background())
+	require.NoError(t, err)
+	require.Len(t, clients, 1)
+	require.Equal(t, 4*time.Second, clients[0].staleTimeout)
+	require.Equal(t, []string{"websecure"}, clients[0].secureEntryPoints)
+}
