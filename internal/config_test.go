@@ -1,10 +1,8 @@
 package internal
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -68,10 +66,7 @@ func TestPrepareClients_probeStatus(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
+	buf := nsCaptureLogs(t)
 
 	cfg := &Config{
 		ConnTimeout:  time.Second,

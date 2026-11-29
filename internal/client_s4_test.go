@@ -1,9 +1,7 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -104,10 +102,7 @@ func TestPrepareResponse_skipsUnsupportedServiceWithReason(t *testing.T) {
 		Middlewares: make(map[string]*dynamic.Middleware),
 	}}
 
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
+	buf := nsCaptureLogs(t)
 
 	stats := PollStats{Fresh: true}
 	out := nsClient("127.0.0.1", 8080).prepareResponseWithStats(res, &stats)

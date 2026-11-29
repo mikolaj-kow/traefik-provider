@@ -1,9 +1,7 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -163,10 +161,7 @@ func TestPrepareClients_probeIgnoresRedirects(t *testing.T) {
 		srv.Close()
 	})
 
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
+	buf := nsCaptureLogs(t)
 
 	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
 	require.True(t, ok)

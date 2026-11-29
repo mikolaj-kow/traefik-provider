@@ -5,11 +5,33 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/traefik/genconf/dynamic"
 )
+
+// logCapture keeps log.Writer() reads race-free: httptest servers write to the
+// default logger from their own goroutines while a test inspects the output.
+type logCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.buf.Write(p)
+}
+
+func (c *logCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.buf.String()
+}
 
 func nsClient(host string, api int) *Client {
 	return &Client{endpoint: Endpoint{Host: host, API: api, WEB: 80}}
@@ -29,15 +51,15 @@ func nsSource(refs ...string) *dynamic.Configuration {
 	}}
 }
 
-func nsCaptureLogs(t *testing.T) *bytes.Buffer {
+func nsCaptureLogs(t *testing.T) *logCapture {
 	t.Helper()
 
-	var buf bytes.Buffer
+	out := &logCapture{}
 	old := log.Writer()
-	log.SetOutput(&buf)
+	log.SetOutput(out)
 	t.Cleanup(func() { log.SetOutput(old) })
 
-	return &buf
+	return out
 }
 
 func TestMiddlewareNamesAreEndpointScoped(t *testing.T) {
