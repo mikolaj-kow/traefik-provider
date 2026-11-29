@@ -228,7 +228,6 @@ jobs:
     timeout-minutes: 25
     env:
       GOFLAGS: -mod=vendor
-      TP_E2E_LOG_DIR: ${{ runner.temp }}/security-e2e-logs
       TP_PLUGIN_ROOT: ${{ github.workspace }}
     steps:
       - name: Check out code
@@ -260,6 +259,8 @@ jobs:
         run: go test ./internal -run '^$' -fuzz '^FuzzCheckRule$' -fuzztime=10s
 
       - name: Run security scenarios
+        env:
+          TP_E2E_LOG_DIR: ${{ runner.temp }}/security-e2e-logs
         run: |
           set -euo pipefail
           mkdir -p "$TP_E2E_LOG_DIR"
@@ -269,4 +270,6 @@ jobs:
           done
 
       - name: Audit E2E logs (guardrails, secrets, Stop)
+        env:
+          TP_E2E_LOG_DIR: ${{ runner.temp }}/security-e2e-logs
         run: bash e2e/audit.sh "$TP_E2E_LOG_DIR"
