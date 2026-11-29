@@ -1,5 +1,10 @@
 displayName: Traefik as provider
 type: provider
+# Yaegi v2 is opt-in and available from Traefik v3.8.0. It makes the plugin
+# behave like compiled Go (correct reflect/json semantics, generics, iterators)
+# and adds CPU/goroutine/memory guardrails. A manifest can only request v2,
+# never v1, so this branch must be deployed together with Traefik >= 3.8.0.
+runtimeVersion: v2
 iconPath: .github/logo.png
 
 import: github.com/mikolaj-kow/traefik-provider

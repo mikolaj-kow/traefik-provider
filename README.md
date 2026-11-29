@@ -60,6 +60,14 @@ To use this provider plugin:
                 ignoreInsecure: true
     ```
 
+## Runtime (Yaegi v2)
+
+The plugin manifest requests `runtimeVersion: v2`, so this version requires
+**Traefik 3.8.0 or newer**. Yaegi v2 runs code with compiled-Go semantics
+(correct `reflect`/`json` behaviour, generics, iterators) and adds execution,
+goroutine and memory guardrails. Traefik 3.7.x only has Yaegi v1 and is not
+supported by this branch.
+
 ## Configuration
 
 | Key            | Type   | Default | Description                            |
