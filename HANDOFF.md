@@ -62,7 +62,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 ## 6. Testy — stan
 
 - `gofmt -l` (bez vendor) pusty, `go vet ./...` OK, `go test -count=10 ./...` OK.
-- **`go test -race -count=1 ./...` PRZESZEDŁ** — uruchomiony na `tr-ci.lan` w kontenerze `golang:1.24` (`CGO_ENABLED=1`, gcc 14.2.0), repo zamontowane `ro`; MD5 wszystkich 66 plików `.go` zgodne z lokalnym. Powtórzony na finalnej migawce `c0102d6` (poprawka Yaegi): `ok ... 1.938s` + `ok ... 1.302s`, `-count=1` bez cache. Lokalnie `-race` nie działa (brak gcc).
+- **`go test -race -count=1 ./...` PRZESZEDŁ** — uruchomiony na `tr-ci.lan` w kontenerze `golang:1.24` (`CGO_ENABLED=1`, gcc 14.2.0), repo zamontowane `ro`; MD5 wszystkich plików `.go` zgodne z lokalnym. Wyniki: `c0102d6` → `ok 1.938s / ok 1.302s` (66 plików); `10aed91` (N1+N3/N4) → `ok 1.966s / ok 1.346s` (67 plików), `-count=1` bez cache. Lokalnie `-race` nie działa (brak gcc).
 - Repro Yaegi v1: przed `[gamma gamma gamma]`, po 5/5 × 3 unikalne wartości.
 - **E2E na prawdziwym Traefiku v3.7.19 (binarny release, lokalnie, bez dotykania produkcji) PRZESZEDŁ** na kodzie z `c0102d6`: router `whoami-127_0_0_1__18080@plugin-traefik-provider` publikuje się, martwy endpoint `19999` loguje `could not fetch`, **0 × `Timeout while stopping`**; scenariusz fail-safe (mock zabity po 3 s) → routery zostają, 2 × `keeping last known configuration`. Harness: `/tmp/e2e-run.sh`, `/tmp/e2e-failsafe.sh`; logi `/tmp/tp-e2e/work-repo-fix/`, `/tmp/tp-e2e/work-repo-fs-fix/`.
 - Wersja kontenerowa E2E na tym hoście zablokowana (brak uprawnień do dockera/cgroup); gotowy przepis w wiadomości sesji `ses_ddb378bfcffe3cmmbdnfcYR638`.
@@ -131,3 +131,11 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - Testy: `internal/passthrough_test.go`, rozszerzone `internal/config_test.go` i `config_test.go`; `go vet`, `go test -count=5 ./...` OK. E2E pod Yaegi (`/tmp/e2e-run.sh`, `/tmp/e2e-failsafe.sh`) przechodzi: routery publikują się, 0 timeoutów shutdownu, fail-safe 2× `keeping last known configuration`.
 - **Próba produkcyjna (tylko lokalnie):** jako atrapę podstawiono prawdziwy `rawdata` z `192.168.80.50:8080` (2 routery, 2 middleware'y). Wynik: `bao-...` ma `entryPoints=['web']`, `priority=10`, `middlewares=['bao-lan-allowlist@plugin-traefik-provider']`, `status=enabled`; definicja middleware'a jest w rawdata, 0 błędów, 0 timeoutów. Log: `/tmp/tp-e2e/prod-traefik.log`, dane `/tmp/tp-e2e/prod-rehearsal-after.json`.
 - **Wdrożenie:** wymaga ponownej zgody ownera (zmiana zachowania routingu). Kroki jak w §9, ale źródła z `10aed91`; static config się nie zmienia. Backup przed recreate obowiązkowy.
+
+## 13. Yaegi v2 (badanie lokalne, bez zmian w repo)
+
+- Traefik 3.8.0 (`traefik_v3.8.0_linux_amd64`, binarka `/tmp/tp-v2/bin/traefik`) + `runtimeVersion: v2` w **kopii** manifestu pluginu: router `@plugin` publikuje się, martwy endpoint jest retry'owany, fail-safe działa (10× `keeping last known configuration`), 0 błędów `budget`/`maxgoroutine`/`panic`, 0 `Timeout while stopping`. Logi `/tmp/tp-v2/traefik-v2fs.log`.
+- Dowód, że v2 faktycznie działa: plugin z iteratorem `for v := range tpSeq` (range-over-func) ładuje się pod 3.8 + v2, a pod 3.7.19/Yaegi v1 odrzuca go błędem interpretera. `min`/generics nie są dowodem — v0.16.3 je obsługuje.
+- `defaultRuntimeVersion: v2` w static configu objąłby **oba** pluginy Yaegi (nasz i `traefik-proxmox-provider`); bezpieczniej ustawić `runtimeVersion: v2` tylko w naszym manifeście. Manifest nie może „poprosić o v1" — po wpisaniu v2 plugin zawsze używa v2.
+- v2 daje zgodność z `go build` (go/types + SSA), poprawne `reflect` (klasa błędów z `json.Marshaler`/`dynamic.JSONPayload` znika), generics/iteratory, ~2× szybsze pluginy header/regex i ograniczenia CPU/gorutyn/pamięci; koszt: ~110 ms przy pierwszym ładowaniu i ~16 MB na plugin, eksperymentalne, brak cgo/assembly.
+- Praca: 0 linii kodu; 1 linia w `.traefik.yml` + upgrade obrazu Traefika `v3.7.19` → `v3.8.0` i recreate (wymaga zgody). Reszta to weryfikacja logów/routerów.
