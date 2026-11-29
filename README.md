@@ -6,8 +6,15 @@ This is a custom provider plugin for [Traefik v3](https://doc.traefik.io/traefik
 based on the state of another Traefik instance. It polls the `/api/rawdata` endpoint of the remote Traefik and translates 
 the configuration into the current instance.
 
+> **Fork status (v0.5.0).** This repository is an actively maintained fork of
+> [`im-kulikov/traefik-provider`](https://github.com/im-kulikov/traefik-provider). It uses its own Go module path and
+> requires **Traefik 3.8.0 or newer**. Install it with `localPlugins` as shown below — the public Plugin Catalog lists
+> the original upstream module, not this fork. Security work is developed on `feat/hardening` and released only after
+> end-to-end verification against a real Traefik 3.8.0.
+
 ## Table of Contents
 
+- [Fork status](#fork-status)
 - [Features](#features)
 - [Installation](#installation)
 - [Runtime (Yaegi v2)](#runtime-yaegi-v2)
@@ -20,8 +27,31 @@ the configuration into the current instance.
    - [🏡 Example: Distributed HomeLab with Multiple Docker Hosts](#-example-distributed-homelab-with-multiple-docker-hosts)
    - [✅ Perfect for:](#-perfect-for)
 - [Relation to upstream](#relation-to-upstream)
-- [Version](#version)
+- [Releases](#releases)
 - [License](#license)
+
+## Fork status
+
+| | |
+| --- | --- |
+| Latest release | **v0.5.0** ([tag](https://github.com/mikolaj-kow/traefik-provider/releases/tag/v0.5.0)) |
+| Go module | `github.com/mikolaj-kow/traefik-provider` |
+| Required Traefik | **3.8.0+** (Yaegi v2 runtime, requested in `.traefik.yml`) |
+| Installation | `experimental.localPlugins` only — see below |
+| Origin | Fork of `im-kulikov/traefik-provider`, MIT licensed |
+
+What differs from the upstream release available in the Plugin Catalog:
+
+* Yaegi v2 runtime with compiled-Go semantics and execution guardrails (upstream catalog entry is `v0.3.0-rc.1`).
+* Fail-safe polling: one unreachable endpoint no longer discards routes collected from healthy endpoints.
+* Discovered routers keep their `priority`, `entryPoints` and `middlewares`; foreign-provider and `@internal`
+  middleware references are skipped instead of disabling the router.
+* Fetch hardening: response size and redirect limits, strict host validation, publication policy and per-endpoint
+  TLS identity / request authentication (S0–S3).
+* Resilience: panic recovery per poll, explicit withdrawal of routers after `staleTimeout`, and a committed
+  security E2E harness (S4–S5).
+* Startup probes are diagnostic only, with IPv6 endpoint literals and strict config validation.
+* Pinned CI with `govulncheck` and E2E jobs that run the plugin under Traefik 3.8.0.
 
 ## Features
 
@@ -29,6 +59,7 @@ the configuration into the current instance.
 * Supports multiple endpoints
 * Customizable polling interval and timeout
 * Integrates with existing TLS resolvers
+* Fail-safe aggregation: partial source failures do not wipe out the whole published configuration
 
 ## Installation
 
@@ -172,6 +203,17 @@ and publication policy, TLS identity and request authentication, resilience and
 stale handling) is documented in [SECURITY.md](SECURITY.md), including the
 fail-safe rule for rejected snapshots and the known limitations.
 
+`/api/rawdata` exposes the source instance's full routing configuration, including any values carried in middleware
+configuration. Treat the polling hop as sensitive:
+
+* Bind the source API entrypoint to a private address — never `0.0.0.0`.
+* Restrict the router exposing `api@internal` with `ipAllowList` (or equivalent) to the host that polls it.
+* Use TLS or an authenticated channel when the hop crosses an untrusted network.
+
+The provider only reads from the source and never writes to it. However, a forged response can inject routers into the
+destination, so network controls around the source API are part of the deployment, not an optional extra. The S2
+publication policy and S3 `tls`/`auth` blocks add in-protocol controls on top of those network measures.
+
 The `security-e2e` CI job runs the committed harness in [`e2e/`](e2e/README.md)
 against a real Traefik v3.8.0 / Yaegi v2 binary: baseline, enforced and warned
 policy, bad TLS pin, missing auth, insecure TLS, panic recovery, stale
@@ -211,7 +253,7 @@ This plugin makes it possible to:
 - Configure routing on the primary node without duplicating setup
 - Apply unified access policies and security settings
 
-#### Router attributes (fork v0.3.1-swx.1)
+#### Router attributes (since fork v0.3.1-swx.1)
 
 Discovered routers keep their `priority`, `entryPoints` and `middlewares`.
 Middleware definitions are copied from the source `/api/rawdata` and referenced
@@ -239,16 +281,30 @@ maintainer so far. The intended next step is to propose this hardening work
 upstream **as v2** — with `runtimeVersion: v2`, Traefik 3.8.0+ and no backport
 to Yaegi v1. The test-only `panicProbe` hook is removed before that PR.
 
-Use `experimental.localPlugins` only: adding an
+The Traefik Plugin Catalog indexes the original repository and module path;
+this fork is installed from source via `localPlugins` and is not affiliated
+with the upstream maintainer. Use `experimental.localPlugins` only: adding an
 `experimental.plugins.traefik-provider` entry as well downloads the upstream
 module under the same plugin name and collides on start.
 
-## Version
+## Releases
 
-The work in progress is intended for **v0.5.0**. At this point it is prepared
-locally only: no tag, no release and no push have been made, and publishing
-requires the owner's approval. The current released version remains v0.4.0
-(Yaegi v2).
+### v0.5.0
+
+* Security hardening S0–S5: fetch and host validation, middleware namespace isolation and publication policy,
+  leaf TLS identity and request authentication, poll resilience, `secureEntryPoints` and `staleTimeout`.
+* [SECURITY.md](SECURITY.md) documents the threat model, every option with its default and a step-by-step rollout guide.
+* Committed [`e2e/`](e2e/README.md) harness: 10 scenarios against a real Traefik v3.8.0 / Yaegi v2 binary plus a
+  short fuzz run of the S2 rule lexer; the `security-e2e` CI job runs it on every push.
+* **Breaking:** middleware names are namespace-qualified per endpoint (S1) — see [Breaking changes](#breaking-changes).
+* Requires Traefik 3.8.0+; there is no Yaegi v1 backport.
+
+### v0.4.0
+
+* Yaegi v2 runtime (Traefik 3.8.0+), verified end-to-end under a real Traefik instance.
+* Pinned CI: `govulncheck`, conditional Codecov/GoReleaser steps and a Yaegi v2 E2E job.
+* Fail-safe multi-endpoint polling, router attribute propagation, IPv6 literals and config validation carried over from
+  the fork's earlier releases.
 
 ## License
 
