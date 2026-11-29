@@ -71,7 +71,12 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 3. `go test -race` — dociągnąć kompilator C albo uruchomić na hostcie deweloperskim.
 4. PR do upstreamu `im-kulikov/traefik-provider` (#9/#10 wciąż otwarte) — tylko na wyraźne żądanie.
 5. Backlog (Project knowledge): `authorizationHeader` / zabezpieczenie API L2.
-6. Po stałym fixie PMTU `75↔80` przywrócić endpoint `80.50` w `config/tr-main/traefik.yml` (teraz zakomentowany) — wróci sync `bao.swx`.
+6. ~~PMTU `75↔80` i endpoint `80.50`~~ — **ZROBIONE 2026-11-29**: router
+   Edimax RA21S/MT7621 ma `eth0` MTU 1504 (jumbo nie przechodzi), więc owner
+   wybrał obejście MSS: `zz-tcp-mss-clamp` na `75.50` i `80.50`
+   (`TCPMSS --set-mss 1300`, persistentne przez `if-up.d`). Endpoint `80.50`
+   przywrócony w `config/tr-main/traefik.yml`; po recreacie 42 routerów,
+   8 `@plugin`, `bao.swx` = 200. Docelowo: wirtualizacja routera i jumbo end-to-end.
 
 ## 8. Czego NIE dotykać bez zgody
 
