@@ -89,7 +89,9 @@ func fetchConfig(
 		// so the provider silently discovers only the last endpoint's routers.
 		cli := client
 
-		run.Go(func(context.Context) error {
+		run.Go(func(ctx context.Context) error {
+			// Yaegi v1 needs the parameter named: an unnamed parameter gets
+			// no frame slot and the first argument overwrites cli.FetchRaw.
 			if err := cli.FetchRaw(fetchCtx, merge); err != nil {
 				// Deliberately logged and swallowed. Returning the error would
 				// cancel the context shared by every fetch in this poll, so a
@@ -209,10 +211,11 @@ func (p *Provider) Provide(out chan<- json.Marshaler) error {
 					}
 					p.mu.Unlock()
 
-					// Never block forever if Traefik stops reading the channel:
-					// cancelling the routine on Stop() releases this send.
+					// Yaegi v1's reflect.Select rejects a named interpreted
+					// struct on an interface channel; hold it as json.Marshaler.
+					var marshaler json.Marshaler = payload
 					select {
-					case out <- payload:
+					case out <- marshaler:
 					case <-top.Done():
 						return nil
 					}
