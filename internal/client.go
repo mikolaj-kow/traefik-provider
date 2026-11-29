@@ -30,6 +30,40 @@ func PrepareName(name, endpoint string) string {
 	return fmt.Sprintf("%s-%s", name, strings.NewReplacer(".", "_", ":", "__").Replace(endpoint))
 }
 
+// passMiddlewares copies middleware definitions from the source rawdata into
+// the published configuration and rewrites references to their bare names, so
+// they resolve under this plugin's provider instead of dangling on the
+// destination. Internal and undefined (foreign-provider) middlewares are
+// skipped: referencing one would disable the whole router on the destination.
+func passMiddlewares(res *dynamic.Configuration, out *dynamic.Configuration, refs []string) []string {
+	var names []string
+	seen := make(map[string]bool)
+
+	for _, ref := range refs {
+		if ref == "" || strings.HasSuffix(ref, "@internal") {
+			continue
+		}
+
+		bare := strings.Split(ref, "@")[0]
+		// Our own redirect middleware must stay ours.
+		if bare == "" || bare == "http2https" || seen[bare] {
+			continue
+		}
+
+		if res.HTTP == nil || res.HTTP.Middlewares[ref] == nil {
+			continue
+		}
+
+		if out.HTTP.Middlewares[bare] == nil {
+			out.HTTP.Middlewares[bare] = res.HTTP.Middlewares[ref]
+		}
+		seen[bare] = true
+		names = append(names, bare)
+	}
+
+	return names
+}
+
 func (c *Client) Endpoint() string {
 	if c == nil {
 		return "empty"
@@ -93,10 +127,22 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 			}
 		}
 
-		output.HTTP.Routers[name] = &dynamic.Router{
-			Service: name,
-			Rule:    item.Rule,
+		// N1: keep the router attributes that are meaningful on the destination
+		// too. EntryPoints and Priority are plain values; Middlewares need their
+		// definitions copied as well (see passMiddlewares) or they would dangle.
+		// ruleSyntax is not representable: vendored genconf v0.5.2 (latest
+		// released) has no such field on dynamic.Router.
+		router := &dynamic.Router{
+			Service:     name,
+			Rule:        item.Rule,
+			Priority:    item.Priority,
+			EntryPoints: append([]string(nil), item.EntryPoints...),
 		}
+		passed := passMiddlewares(res, &output, item.Middlewares)
+		if len(passed) > 0 {
+			router.Middlewares = append(router.Middlewares, passed...)
+		}
+		output.HTTP.Routers[name] = router
 
 		var servers []dynamic.Server
 		for range service.LoadBalancer.Servers {
@@ -110,16 +156,18 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 		}
 
 		if c.resolver != nil {
-			output.HTTP.Routers[name].Middlewares = append(
-				output.HTTP.Routers[name].Middlewares,
-				"http2https",
-			)
+			router.Middlewares = append(router.Middlewares, "http2https")
 
-			output.HTTP.Routers[name+"-secure"] = &dynamic.Router{
-				Service: name,
-				Rule:    item.Rule,
-				TLS:     &dynamic.RouterTLSConfig{CertResolver: *c.resolver},
+			secure := &dynamic.Router{
+				Service:  name,
+				Rule:     item.Rule,
+				Priority: item.Priority,
+				TLS:      &dynamic.RouterTLSConfig{CertResolver: *c.resolver},
 			}
+			if len(passed) > 0 {
+				secure.Middlewares = append(secure.Middlewares, passed...)
+			}
+			output.HTTP.Routers[name+"-secure"] = secure
 
 			output.HTTP.Middlewares["http2https"] = &dynamic.Middleware{
 				RedirectScheme: &dynamic.RedirectScheme{Scheme: "https", Permanent: true},

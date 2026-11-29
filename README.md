@@ -112,6 +112,16 @@ This plugin makes it possible to:
 - Configure routing on the primary node without duplicating setup
 - Apply unified access policies and security settings
 
+#### Router attributes (fork v0.3.1-swx.1)
+
+Discovered routers keep their `priority`, `entryPoints` and `middlewares`.
+Middleware definitions are copied from the source `/api/rawdata` and referenced
+by their bare name under this provider; `@internal` and undefined
+(foreign-provider) middleware references are skipped so they cannot disable the
+router on the destination. `ruleSyntax` is **not** propagated: the vendored
+`github.com/traefik/genconf` v0.5.2 (latest release) has no such field on
+`dynamic.Router`.
+
 ### ✅ Perfect for:
 
 - A **distributed self-hosted environment**
