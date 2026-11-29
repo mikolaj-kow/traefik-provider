@@ -3,7 +3,7 @@
 ## 1. Gdzie jest
 
 - **Fork lokalny:** `/home/harness/smartloft-meta/traefik-provider-fork`
-- **Branch:** `v0.3.1-swx.1`, HEAD `fec2c3e` (przed dołożeniem tego handoffu)
+- **Branch:** `v0.3.1-swx.1`, HEAD `c0102d6` (kod gotowy do wdrożenia, ale **nie wdrożony** — §9/§11)
 - **GitHub fork:** https://github.com/mikolaj-kow/traefik-provider (parent: `im-kulikov/traefik-provider`)
 - **Remote'y w forkach:**
   - `github` → `https://github.com/mikolaj-kow/traefik-provider.git`
@@ -36,6 +36,9 @@ Baza: `acb4245f94a18140299e98f452b8e3067fbc1321` = `v0.3.0-rc.1` (wersja z produ
 | `ef98bd1` | B5 — `tls.ignoreInsecure` |
 | `d1de0c1` | rename modułu na `github.com/smartloft/traefik-provider-fabric` |
 | `fec2c3e` | **`package traefik_provider_fabric`** — nazwa pakietu musi odpowiadać ostatniemu segmentowi `moduleName` |
+| `89d4f77` | rename modułu/package na `github.com/mikolaj-kow/traefik-provider` / `traefik_provider` |
+| `977c807` | fail-safe snapshot + hardening (M1–M4, N5) |
+| `c0102d6` | poprawka zgodności z Yaegi v1 (patrz §10) — **ten commit należy wdrożyć** |
 
 Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(client:%q): %w`), testy PR-ów poprawione na `internal.PrepareName`, w `fetchConfig` jest jednocześnie `cli := client` i log+swallow z #9.
 
@@ -46,6 +49,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - Na hoście 75.50 źródła pluginu: `/opt/traefik-fabric/config/tr-main/plugins-local/src/github.com/smartloft/traefik-provider-fabric/` (skopiowane bez `.git`).
 - `tr-main` po recreate: healthy, **38 routerów (4 `@plugin`), 0 błędów w logach**. `repo.swx`/`trek.swx`/`bao.smartloft.eu` = 200.
 - Backup-i: `backup-20261129-003459` na 75.50 (static config + compose), `backup-20261128-225736` na 99.10, `/etc/traefik/traefik.yml.bak-20261128` na 75.11.
+- **Stan obecny (po przywróceniu endpointu 80.50, §7.6): 42 routery, 8 `@plugin`** — do tej liczby porównuj po wdrożeniu z §9/§11. Powyższe 38/4 to stan historyczny z pierwszego recreate'u.
 
 ## 5. Pułapki — nie powtarzaj
 
@@ -57,18 +61,19 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 
 ## 6. Testy — stan
 
-- `gofmt -l` (bez vendor) pusty, `go vet ./...` OK.
-- `go test -count=10 ./...` OK. **`go test -race` nieuruchomiony** — brak kompilatora C w harnessie.
+- `gofmt -l` (bez vendor) pusty, `go vet ./...` OK, `go test -count=10 ./...` OK.
+- **`go test -race -count=1 ./...` PRZESZEDŁ** — uruchomiony na `tr-ci.lan` w kontenerze `golang:1.24` (`CGO_ENABLED=1`, gcc 14.2.0), repo zamontowane `ro`; MD5 plików `.go` zgodne z lokalnym. Lokalnie `-race` nie działa (brak gcc).
 - Repro Yaegi v1: przed `[gamma gamma gamma]`, po 5/5 × 3 unikalne wartości.
-- Nie testowano całego pluginu pod prawdziwym Traefikiem z atrapą martwego endpointu (tylko izolowany repro i testy Go).
+- **E2E na prawdziwym Traefiku v3.7.19 (binarny release, lokalnie, bez dotykania produkcji) PRZESZEDŁ** na kodzie z `c0102d6`: router `whoami-127_0_0_1__18080@plugin-traefik-provider` publikuje się, martwy endpoint `19999` loguje `could not fetch`, **0 × `Timeout while stopping`**; scenariusz fail-safe (mock zabity po 3 s) → routery zostają, 2 × `keeping last known configuration`. Harness: `/tmp/e2e-run.sh`, `/tmp/e2e-failsafe.sh`; logi `/tmp/tp-e2e/work-repo-fix/`, `/tmp/tp-e2e/work-repo-fs-fix/`.
+- Wersja kontenerowa E2E na tym hoście zablokowana (brak uprawnień do dockera/cgroup); gotowy przepis w wiadomości sesji `ses_ddb378bfcffe3cmmbdnfcYR638`.
 
 Środowisko testowe w tym sesji: `export PATH=/tmp/opencode/go/bin:/tmp/opencode/bin:$PATH` (go1.27.4, yaegi v0.16.1). Repro: `/tmp/opencode/looprepro.go`. Push do GitHubu: `GIT_ASKPASS=/tmp/opencode/gh-askpass.sh` (skrypt czyta token z `~/.config/openchamber/github-auth.json`; nie wypisuje go).
 
 ## 7. Otwarte zadania dla następnej sesji
 
 1. ~~**Decyzja ownera: wyrównać `moduleName` z nazwą forka?**~~ **ROZSTRZYGNIĘTE 2026-11-29: TAK — wyrównano w kodzie.** Szczegóły i kroki wdrożenia w §9.
-2. E2E test odporności: dodać martwy endpoint do listy i potwierdzić log `endpoint unreachable at startup, will retry on next poll` oraz że zdrowe routery `@plugin` zostają w rawdata (potem cofnąć).
-3. `go test -race` — dociągnąć kompilator C albo uruchomić na hostcie deweloperskim.
+2. ~~E2E test odporności z martwym endpointem~~ — **ZROBIONE 2026-11-29**, dowody w §6 i §10.
+3. ~~`go test -race`~~ — **ZROBIONE 2026-11-29** na `tr-ci.lan`, dowód w §6.
 4. PR do upstreamu `im-kulikov/traefik-provider` (#9/#10 wciąż otwarte) — tylko na wyraźne żądanie.
 5. Backlog (Project knowledge): `authorizationHeader` / zabezpieczenie API L2.
 6. ~~PMTU `75↔80` i endpoint `80.50`~~ — **ZROBIONE 2026-11-29**: router
@@ -77,6 +82,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
    (`TCPMSS --set-mss 1300`, persistentne przez `if-up.d`). Endpoint `80.50`
    przywrócony w `config/tr-main/traefik.yml`; po recreacie 42 routerów,
    8 `@plugin`, `bao.swx` = 200. Docelowo: wirtualizacja routera i jumbo end-to-end.
+7. **Wdrożenie kodu z `c0102d6` na `tr-main` — CZEKA NA WYRAŹNĄ ZGODĘ OWNERA** (kroki w §9/§11). Nie restartować bez potwierdzenia.
 
 ## 8. Czego NIE dotykać bez zgody
 
@@ -93,7 +99,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - **NIE WDROŻONE na hostach.** Wdrożenie wymaga świadomego restartu i backupu wg §4–5:
   1. Skopiować całe źródła (**z `vendor/`**, bez `.git`) do `/opt/traefik-fabric/config/tr-main/plugins-local/src/github.com/mikolaj-kow/traefik-provider/` na 75.50.
   2. W `config/tr-main/traefik.yml` zmienić `experimental.localPlugins.traefik-provider.moduleName` na `github.com/mikolaj-kow/traefik-provider`. Klucz `providers.plugin.traefik-provider` bez zmiany.
-  3. Backup static configu + compose, recreate `tr-main`, sprawdzić 38 routerów (4 `@plugin`), 0 błędów i brak `undefined: traefik_provider` w logach.
+  3. Backup static configu + compose, recreate `tr-main`, sprawdzić **42 routery (8 `@plugin`)**, 0 błędów i brak `undefined: traefik_provider` / `Timeout while stopping` w logach.
   4. Stary katalog `.../github.com/smartloft/traefik-provider-fabric/` usunąć dopiero po potwierdzeniu działania.
 - Yaegi wyprowadza pakiet z ostatniego segmentu `moduleName` (`-` → `_`) → `traefik_provider`, zgodne z nowym `package`.
 
@@ -105,4 +111,13 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - **M4:** wysyłka do `out` przez `select` na `top.Done()` — zablokowany konsument nie zatrzymuje pollingu.
 - **N5:** `provideOnce` — powtórne `Provide()` nie uruchamia drugiej pętli.
 - Testy: `provider_resilience_test.go`, `internal/nilguard_test.go`; `gofmt`/`go vet`/`go test -count=10 ./...` OK.
-- **Zmiana zachowania do obserwacji:** przy chwilowej niedostępności *wszystkich* endpointów routery `@plugin` zostają (ostatni snapshot) zamiast znikać. Celowe (fail-safe); w logach pojawia się `keeping last known configuration`. `go test -race` nadal do uruchomienia poza harnessem.
+- **Zmiana zachowania do obserwacji:** przy chwilowej niedostępności *wszystkich* endpointów routery `@plugin` zostają (ostatni snapshot) zamiast znikać. Celowe (fail-safe); w logach pojawia się `keeping last known configuration`.
+- **Regresja pod Yaegi wykryta i naprawiona w `c0102d6`.** Hardening z `977c807` działał w testach Go, ale pod interpreterem Yaegi v1 (Traefik 3.7.19) nie publikował routerów i wieszał shutdown. Dwie niezależne przyczyny: (1) `run.Go(func(context.Context) error {...})` — nienazwany parametr nie dostaje slotu w ramce Yaegi, pierwszy argument nadpisuje metodę `cli.FetchRaw` i gorutyna fetchu nigdy nie startuje; (2) `select { case out <- payload }` z `dynamic.JSONPayload` na `chan<- json.Marshaler` — `reflect.Select` Yaegi odrzuca typ zinterpretowany. Naprawa: nazwać parametr `ctx` i wprowadzić `var marshaler json.Marshaler = payload` przed `select`. Cała logika fail-safe (M1–M4, N5) zostaje nienaruszona; `routine.go` i `internal/client.go` bez zmian. Reproducer i instrumentacja w `/tmp/yrepro`, fix referencyjny `/tmp/tp-fix2`.
+- **Weryfikacja finalnego kodu:** `go vet`, `go test -count=5 ./...`, E2E normalny i fail-safe (§6) — przechodzą. `go test -race` przechodzi na `tr-ci.lan` (§6).
+
+## 11. Punkt decyzji: wdrożenie (CZEKA NA OWNERA)
+
+- Kod jest gotowy: `c0102d6` zawiera rename + fail-safe + poprawkę Yaegi. **Nic z tego nie jest na hostach swx.** Produkcja wciąż działa na starym kodzie i jest zdrowa (42 routery, 8 `@plugin`).
+- Owner nie wyraził jeszcze zgody na restart `tr-main`. Kroki: dokładnie §9 (z poprawioną liczbą routerów 42/8), z tym że źródła do skopiowania to stan z `c0102d6` (nie `89d4f77`).
+- Po recreacie sprawdzić w logach: brak `undefined: traefik_provider`, brak `Timeout while stopping`, brak `panic in plugin routine`; w `/api/rawdata` 42 routery / 8 `@plugin`. W razie problemów rollback = poprzedni static config + poprzedni katalog źródeł z backupu (§5.2).
+- Zmiana do obserwacji: przy chwilowej niedostępności *wszystkich* endpointów routery zostają (fail-safe) zamiast znikać — to zamierzone.
