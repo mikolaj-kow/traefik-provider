@@ -21,11 +21,14 @@ type Endpoint struct {
 	TLS  *TLS   `json:"tls"     yaml:"tls"     toml:"tls"     mapstructure:"tls"`
 }
 
+//nolint:lll // The public tag pattern needs four keys on every field.
 type Config struct {
-	ConnTimeout  string     `json:"connTimeout"  yaml:"connTimeout"  toml:"connTimeout"  mapstructure:"connTimeout"`
-	PollInterval string     `json:"pollInterval" yaml:"pollInterval" toml:"pollInterval" mapstructure:"pollInterval"`
-	Endpoints    []Endpoint `json:"endpoints"    yaml:"endpoints"    toml:"endpoints"    mapstructure:"endpoints"`
-	TLSResolver  *string    `json:"tlsResolver"  yaml:"tlsResolver"  toml:"tlsResolver"  mapstructure:"tlsResolver"`
+	ConnTimeout      string     `json:"connTimeout"      yaml:"connTimeout"      toml:"connTimeout"      mapstructure:"connTimeout"`
+	PollInterval     string     `json:"pollInterval"     yaml:"pollInterval"     toml:"pollInterval"     mapstructure:"pollInterval"`
+	MaxResponseBytes int        `json:"maxResponseBytes" yaml:"maxResponseBytes" toml:"maxResponseBytes" mapstructure:"maxResponseBytes"`
+	MaxRedirects     int        `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
+	Endpoints        []Endpoint `json:"endpoints"        yaml:"endpoints"        toml:"endpoints"        mapstructure:"endpoints"`
+	TLSResolver      *string    `json:"tlsResolver"      yaml:"tlsResolver"      toml:"tlsResolver"      mapstructure:"tlsResolver"`
 
 	*internal.Config `mapstructure:"-"`
 }
@@ -48,27 +51,40 @@ func (c *Config) validate() error {
 		return fmt.Errorf("wrong poll interval(%q): %w", c.PollInterval, err)
 	}
 
+	if c.Config.ConnTimeout < internal.MinConnTimeout {
+		return fmt.Errorf("wrong connection timeout(%q): too short", c.ConnTimeout)
+	}
+
+	if c.Config.PollInterval < internal.MinPollInterval {
+		return fmt.Errorf("wrong poll interval(%q): too short", c.PollInterval)
+	}
+
+	if c.MaxResponseBytes == 0 {
+		c.MaxResponseBytes = internal.DefaultMaxResponseBytes
+	}
+	if c.MaxRedirects == 0 {
+		c.MaxRedirects = internal.DefaultMaxRedirects
+	}
+
+	if err = internal.ValidateOptions(c.MaxResponseBytes, c.MaxRedirects); err != nil {
+		return err
+	}
+
+	c.Config.MaxResponseBytes = c.MaxResponseBytes
+	c.Config.MaxRedirects = c.MaxRedirects
+
 	if len(c.Endpoints) == 0 {
 		return fmt.Errorf("empty endpoints: %d", len(c.Endpoints))
 	}
 
+	if len(c.Endpoints) > internal.MaxEndpoints {
+		return fmt.Errorf("too many endpoints: %d", len(c.Endpoints))
+	}
+
+	seen := make(map[string]struct{}, len(c.Endpoints))
 	for i, endpoint := range c.Endpoints {
-		if endpoint.Host == "" {
-			return fmt.Errorf("empty #%d endpoint host", i)
-		}
-
-		if endpoint.API <= 0 {
-			return fmt.Errorf("empty #%d endpoint apiPort: %d", i, endpoint.API)
-		}
-		if endpoint.API > 65535 {
-			return fmt.Errorf("invalid #%d endpoint apiPort: %d", i, endpoint.API)
-		}
-
-		if endpoint.WEB <= 0 {
-			return fmt.Errorf("empty #%d endpoint webPort: %d", i, endpoint.WEB)
-		}
-		if endpoint.WEB > 65535 {
-			return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
+		if err = validatePublicEndpoint(i, endpoint, seen); err != nil {
+			return err
 		}
 
 		internalEndpoint := internal.Endpoint{
@@ -89,4 +105,36 @@ func (c *Config) validate() error {
 	}
 
 	return c.Validate()
+}
+
+func validatePublicEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) error {
+	if endpoint.Host == "" {
+		return fmt.Errorf("empty #%d endpoint host", i)
+	}
+
+	if endpoint.API <= 0 {
+		return fmt.Errorf("empty #%d endpoint apiPort: %d", i, endpoint.API)
+	}
+	if endpoint.API > 65535 {
+		return fmt.Errorf("invalid #%d endpoint apiPort: %d", i, endpoint.API)
+	}
+
+	if endpoint.WEB <= 0 {
+		return fmt.Errorf("empty #%d endpoint webPort: %d", i, endpoint.WEB)
+	}
+	if endpoint.WEB > 65535 {
+		return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
+	}
+
+	key, err := internal.ValidateEndpoint(endpoint.Host, endpoint.API)
+	if err != nil {
+		return fmt.Errorf("invalid #%d endpoint host: %q: %w", i, endpoint.Host, err)
+	}
+
+	if _, ok := seen[key]; ok {
+		return fmt.Errorf("duplicate #%d endpoint: %s:%d", i, endpoint.Host, endpoint.API)
+	}
+	seen[key] = struct{}{}
+
+	return nil
 }

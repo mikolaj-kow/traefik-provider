@@ -2,6 +2,7 @@ package traefik_provider
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/traefik/genconf/dynamic"
+
+	"github.com/mikolaj-kow/traefik-provider/internal"
 )
 
 func TestConfig_validate(t *testing.T) {
@@ -97,5 +100,127 @@ func TestConfig_tlsIgnoreInsecure(t *testing.T) {
 		require.NotEmpty(t, msg)
 	default:
 		t.Fatal("no configuration fetched over HTTPS with a self-signed certificate")
+	}
+}
+
+func TestConfig_jsonDecode(t *testing.T) {
+	const decoded = `{"connTimeout":"15s","pollInterval":"5s","maxResponseBytes":1048576,"maxRedirects":0,` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(decoded), &cfg))
+	require.NoError(t, cfg.validate())
+	require.Equal(t, 1048576, cfg.Config.MaxResponseBytes)
+	require.Equal(t, internal.DefaultMaxRedirects, cfg.Config.MaxRedirects)
+
+	const absent = `{"connTimeout":"15s","pollInterval":"5s",` +
+		`"endpoints":[{"host":"127.0.0.1","apiPort":8080,"webPort":80}]}`
+
+	var defaults Config
+	require.NoError(t, json.Unmarshal([]byte(absent), &defaults))
+	require.NoError(t, defaults.validate())
+	require.Equal(t, internal.DefaultMaxResponseBytes, defaults.Config.MaxResponseBytes)
+	require.Equal(t, internal.DefaultMaxRedirects, defaults.Config.MaxRedirects)
+}
+
+func TestConfig_validateHardening(t *testing.T) {
+	valid := func() *Config {
+		return &Config{
+			ConnTimeout:  "15s",
+			PollInterval: "5s",
+			Endpoints:    []Endpoint{{Host: "localhost", API: 8080, WEB: 80}},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		modify func(*Config)
+		want   string
+	}{
+		{
+			name:   "poll interval 500ms",
+			modify: func(c *Config) { c.PollInterval = "500ms" },
+			want:   "wrong poll interval",
+		},
+		{
+			name:   "connection timeout 10ms",
+			modify: func(c *Config) { c.ConnTimeout = "10ms" },
+			want:   "wrong connection timeout",
+		},
+		{
+			name:   "max redirects 11",
+			modify: func(c *Config) { c.MaxRedirects = 11 },
+			want:   "wrong max redirects: 11",
+		},
+		{
+			name:   "max response bytes 1024",
+			modify: func(c *Config) { c.MaxResponseBytes = 1024 },
+			want:   "wrong max response bytes: 1024",
+		},
+		{
+			name:   "bad host slash",
+			modify: func(c *Config) { c.Endpoints[0].Host = "a/b" },
+			want:   "invalid #0 endpoint host",
+		},
+		{
+			name:   "bad host credentials",
+			modify: func(c *Config) { c.Endpoints[0].Host = "u:p@h" },
+			want:   "invalid #0 endpoint host",
+		},
+		{
+			name:   "bad host query",
+			modify: func(c *Config) { c.Endpoints[0].Host = "h?x" },
+			want:   "invalid #0 endpoint host",
+		},
+		{
+			name:   "bad host fragment",
+			modify: func(c *Config) { c.Endpoints[0].Host = "h#f" },
+			want:   "invalid #0 endpoint host",
+		},
+		{
+			name:   "bad host whitespace",
+			modify: func(c *Config) { c.Endpoints[0].Host = "h i" },
+			want:   "invalid #0 endpoint host",
+		},
+		{
+			name:   "bad host leading hyphen",
+			modify: func(c *Config) { c.Endpoints[0].Host = "-bad" },
+			want:   "invalid #0 endpoint host",
+		},
+		{
+			name:   "bad host trailing hyphen",
+			modify: func(c *Config) { c.Endpoints[0].Host = "bad-" },
+			want:   "invalid #0 endpoint host",
+		},
+		{name: "duplicate endpoint", modify: func(c *Config) {
+			c.Endpoints = append(c.Endpoints, Endpoint{Host: "localhost", API: 8080, WEB: 8081})
+		}, want: "duplicate #1 endpoint"},
+		{name: "duplicate hostname case", modify: func(c *Config) {
+			c.Endpoints[0].Host = "leaf"
+			c.Endpoints = append(c.Endpoints, Endpoint{Host: "LEAF", API: 8080, WEB: 8081})
+		}, want: "duplicate #1 endpoint"},
+		{name: "duplicate IPv6", modify: func(c *Config) {
+			c.Endpoints = []Endpoint{
+				{Host: "::1", API: 8080, WEB: 80},
+				{Host: "[::1]", API: 8080, WEB: 81},
+			}
+		}, want: "duplicate #1 endpoint"},
+		{name: "65 endpoints", modify: func(c *Config) {
+			for i := range 64 {
+				c.Endpoints = append(
+					c.Endpoints,
+					Endpoint{Host: "localhost", API: 9000 + i, WEB: 80},
+				)
+			}
+		}, want: "too many endpoints: 65"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := valid()
+			tt.modify(cfg)
+
+			require.ErrorContains(t, cfg.validate(), tt.want)
+		})
 	}
 }

@@ -39,12 +39,12 @@ func TestProvider_keepsLastGoodWhenEveryEndpointFails(t *testing.T) {
 	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
 	require.True(t, ok)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 
 	cfg := Config{
-		ConnTimeout:  "100ms",
-		PollInterval: "20ms",
+		ConnTimeout:  "150ms",
+		PollInterval: "1s",
 		Endpoints: []Endpoint{
 			{Host: addr.IP.String(), API: addr.Port, WEB: addr.Port},
 		},
@@ -108,7 +108,7 @@ func TestProvider_slowEndpointDoesNotHideHealthyOnes(t *testing.T) {
 	defer cancel()
 
 	cfg := Config{
-		ConnTimeout:  "50ms",
+		ConnTimeout:  "200ms",
 		PollInterval: "5s",
 		Endpoints: []Endpoint{
 			{Host: fast.IP.String(), API: fast.Port, WEB: fast.Port},

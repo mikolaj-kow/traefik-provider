@@ -18,13 +18,22 @@ import (
 type Client struct {
 	*http.Client
 
-	endpoint Endpoint
-	resolver *string
+	endpoint         Endpoint
+	resolver         *string
+	maxResponseBytes int
 }
 
-const defaultRawPath = "/api/rawdata"
+const (
+	defaultRawPath  = "/api/rawdata"
+	userAgent       = "traefik-provider (github.com/mikolaj-kow/traefik-provider)"
+	maxErrorSnippet = 256
+)
 
-var ErrEmptyResponse = errors.New("received empty response")
+var (
+	ErrEmptyResponse    = errors.New("received empty response")
+	ErrResponseTooLarge = errors.New("response body too large")
+	ErrRedirectRefused  = errors.New("redirect refused")
+)
 
 func PrepareName(name, endpoint string) string {
 	return fmt.Sprintf("%s-%s", name, strings.NewReplacer(".", "_", ":", "__").Replace(endpoint))
@@ -83,21 +92,54 @@ func (c *Client) httpCall(ctx context.Context) (*dynamic.Configuration, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not prepare request for %s: %w", uri, err)
 	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
 
 	var res *http.Response
 	if res, err = c.Do(req); err != nil {
 		return nil, fmt.Errorf("could not make request for %s: %w", uri, err)
 	}
+	defer res.Body.Close() //nolint:errcheck // The body is diagnostic; a close error cannot change the response.
 
-	buf := new(bytes.Buffer)
-	tee := io.TeeReader(res.Body, buf)
-
-	var result dynamic.Configuration
-	if err = json.NewDecoder(tee).Decode(&result.HTTP); err != nil {
-		return nil, fmt.Errorf("could not decode response for %s: %s: %w", uri, buf.String(), err)
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status %d from %s", res.StatusCode, uri)
 	}
 
-	return &result, res.Body.Close()
+	limit := c.maxResponseBytes
+	if limit == 0 {
+		limit = DefaultMaxResponseBytes
+	}
+
+	data, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
+	if err != nil {
+		return nil, fmt.Errorf("could not read response for %s: %w", uri, err)
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf(
+			"could not decode response for %s (%d bytes): %w",
+			uri,
+			len(data),
+			ErrResponseTooLarge,
+		)
+	}
+
+	var result dynamic.Configuration
+	if err = json.NewDecoder(bytes.NewReader(data)).Decode(&result.HTTP); err != nil {
+		snippet := data
+		if len(snippet) > maxErrorSnippet {
+			snippet = snippet[:maxErrorSnippet]
+		}
+
+		return nil, fmt.Errorf(
+			"could not decode response for %s (%d bytes): %q: %w",
+			uri,
+			len(data),
+			snippet,
+			err,
+		)
+	}
+
+	return &result, nil
 }
 
 func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configuration {

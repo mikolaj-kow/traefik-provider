@@ -2,7 +2,6 @@ package internal
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -337,7 +336,7 @@ func TestClient_failure(t *testing.T) {
 	require.NoError(t, err)
 
 	out := make(chan *dynamic.Configuration, 1)
-	require.ErrorIs(t, cli[0].FetchRaw(t.Context(), out), io.EOF)
+	require.ErrorContains(t, cli[0].FetchRaw(t.Context(), out), "unexpected status 400")
 
 	select {
 	case <-ctx.Done():

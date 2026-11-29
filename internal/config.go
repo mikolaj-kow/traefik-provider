@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -24,51 +26,165 @@ type TLS struct {
 	IgnoreInsecure bool `json:"ignoreInsecure" yaml:"ignoreInsecure" toml:"ignoreInsecure" mapstructure:"ignoreInsecure"`
 }
 
+//nolint:lll // The config tag pattern needs four keys on every field.
 type Config struct {
-	ConnTimeout  time.Duration `json:"connTimeout"  yaml:"connTimeout"  toml:"connTimeout"  mapstructure:"connTimeout"`
-	PollInterval time.Duration `json:"pollInterval" yaml:"pollInterval" toml:"pollInterval" mapstructure:"pollInterval"`
-	Endpoints    []Endpoint    `json:"endpoints"    yaml:"endpoints"    toml:"endpoints"    mapstructure:"endpoints"`
-	TLSResolver  *string       `json:"tlsResolver"  yaml:"tlsResolver"  toml:"tlsResolver"  mapstructure:"tlsResolver"`
+	ConnTimeout      time.Duration `json:"connTimeout"      yaml:"connTimeout"      toml:"connTimeout"      mapstructure:"connTimeout"`
+	PollInterval     time.Duration `json:"pollInterval"     yaml:"pollInterval"     toml:"pollInterval"     mapstructure:"pollInterval"`
+	MaxResponseBytes int           `json:"maxResponseBytes" yaml:"maxResponseBytes" toml:"maxResponseBytes" mapstructure:"maxResponseBytes"`
+	MaxRedirects     int           `json:"maxRedirects"     yaml:"maxRedirects"     toml:"maxRedirects"     mapstructure:"maxRedirects"`
+	Endpoints        []Endpoint    `json:"endpoints"        yaml:"endpoints"        toml:"endpoints"        mapstructure:"endpoints"`
+	TLSResolver      *string       `json:"tlsResolver"      yaml:"tlsResolver"      toml:"tlsResolver"      mapstructure:"tlsResolver"`
 }
 
-const defaultPath = "/"
+const (
+	defaultPath = "/"
+
+	DefaultMaxResponseBytes = 32 << 20
+	DefaultMaxRedirects     = 2
+	MinResponseBytes        = 1 << 16
+	MaxAllowedResponseBytes = 1 << 30
+	MaxAllowedRedirects     = 10
+	MaxEndpoints            = 64
+	MinConnTimeout          = 100 * time.Millisecond
+	MinPollInterval         = time.Second
+
+	// hostPattern accepts letters, digits, dots and hyphens, with no leading
+	// or trailing hyphen and an optional trailing dot.
+	hostPattern = `^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.?$`
+)
+
+func (c *Config) applyDefaults() {
+	if c.MaxResponseBytes == 0 {
+		c.MaxResponseBytes = DefaultMaxResponseBytes
+	}
+
+	if c.MaxRedirects == 0 {
+		c.MaxRedirects = DefaultMaxRedirects
+	}
+}
+
+func (c *Config) responseBytes() int {
+	if c.MaxResponseBytes == 0 {
+		return DefaultMaxResponseBytes
+	}
+
+	return c.MaxResponseBytes
+}
+
+func (c *Config) redirects() int {
+	if c.MaxRedirects == 0 {
+		return DefaultMaxRedirects
+	}
+
+	return c.MaxRedirects
+}
+
+// ValidateOptions checks the response limit and the redirect budget. Zero is
+// an unset value and must be replaced by the defaults before calling it.
+func ValidateOptions(maxBytes, maxRedirects int) error {
+	if maxBytes < MinResponseBytes || maxBytes > MaxAllowedResponseBytes {
+		return fmt.Errorf("wrong max response bytes: %d", maxBytes)
+	}
+
+	if maxRedirects < 0 || maxRedirects > MaxAllowedRedirects {
+		return fmt.Errorf("wrong max redirects: %d", maxRedirects)
+	}
+
+	return nil
+}
+
+// ValidateEndpoint checks a host literal and returns a canonical endpoint
+// identity, so duplicates compare equal across case and IPv6 spellings.
+func ValidateEndpoint(host string, port int) (string, error) {
+	if host == "" {
+		return "", errors.New("empty host")
+	}
+
+	candidate := host
+	if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
+		candidate = strings.TrimSuffix(strings.TrimPrefix(candidate, "["), "]")
+	}
+
+	if ip := net.ParseIP(candidate); ip != nil {
+		return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+	}
+
+	valid, err := regexp.MatchString(hostPattern, host)
+	if err != nil {
+		return "", err
+	}
+	if !valid {
+		return "", fmt.Errorf("invalid host %q", host)
+	}
+
+	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(port)), nil
+}
 
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("empty config")
 	}
 
-	if c.ConnTimeout <= 0 {
+	c.applyDefaults()
+
+	if c.ConnTimeout < MinConnTimeout {
 		return fmt.Errorf("wrong connection timeout: %s", c.ConnTimeout)
 	}
 
-	if c.PollInterval <= 0 {
+	if c.PollInterval < MinPollInterval {
 		return fmt.Errorf("wrong poll interval: %s", c.PollInterval)
+	}
+
+	if err := ValidateOptions(c.MaxResponseBytes, c.MaxRedirects); err != nil {
+		return err
 	}
 
 	if len(c.Endpoints) == 0 {
 		return errors.New("empty endpoints")
 	}
 
+	if len(c.Endpoints) > MaxEndpoints {
+		return fmt.Errorf("too many endpoints: %d", len(c.Endpoints))
+	}
+
+	seen := make(map[string]struct{}, len(c.Endpoints))
 	for i, endpoint := range c.Endpoints {
-		if endpoint.Host == "" {
-			return fmt.Errorf("empty #%d endpoint host", i)
-		}
-
-		if endpoint.API <= 0 {
-			return fmt.Errorf("empty #%d endpoint apiPort: %d", i, endpoint.API)
-		}
-		if endpoint.API > 65535 {
-			return fmt.Errorf("invalid #%d endpoint apiPort: %d", i, endpoint.API)
-		}
-
-		if endpoint.WEB <= 0 {
-			return fmt.Errorf("empty #%d endpoint webPort: %d", i, endpoint.WEB)
-		}
-		if endpoint.WEB > 65535 {
-			return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
+		if err := validateEndpoint(i, endpoint, seen); err != nil {
+			return err
 		}
 	}
+
+	return nil
+}
+
+func validateEndpoint(i int, endpoint Endpoint, seen map[string]struct{}) error {
+	if endpoint.Host == "" {
+		return fmt.Errorf("empty #%d endpoint host", i)
+	}
+
+	if endpoint.API <= 0 {
+		return fmt.Errorf("empty #%d endpoint apiPort: %d", i, endpoint.API)
+	}
+	if endpoint.API > 65535 {
+		return fmt.Errorf("invalid #%d endpoint apiPort: %d", i, endpoint.API)
+	}
+
+	if endpoint.WEB <= 0 {
+		return fmt.Errorf("empty #%d endpoint webPort: %d", i, endpoint.WEB)
+	}
+	if endpoint.WEB > 65535 {
+		return fmt.Errorf("invalid #%d endpoint webPort: %d", i, endpoint.WEB)
+	}
+
+	key, err := ValidateEndpoint(endpoint.Host, endpoint.API)
+	if err != nil {
+		return fmt.Errorf("invalid #%d endpoint host: %q: %w", i, endpoint.Host, err)
+	}
+
+	if _, ok := seen[key]; ok {
+		return fmt.Errorf("duplicate #%d endpoint: %s:%d", i, endpoint.Host, endpoint.API)
+	}
+	seen[key] = struct{}{}
 
 	return nil
 }
@@ -89,20 +205,118 @@ func (e Endpoint) buildURI(port int, path string) string {
 	return uri.String()
 }
 
+func newTransport(endpoint Endpoint) *http.Transport {
+	// Clone the default transport instead of building a bare one: the latter
+	// silently drops HTTP/2, proxy settings, connection pooling and timeouts
+	// that Traefik relies on.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.MaxResponseHeaderBytes = 1 << 20
+	transport.MaxIdleConns = 4
+	transport.MaxIdleConnsPerHost = 2
+	transport.IdleConnTimeout = 60 * time.Second
+
+	if endpoint.TLS != nil && endpoint.TLS.IgnoreInsecure {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402
+	}
+
+	return transport
+}
+
+func redirectPolicy(maxRedirects int) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		return checkRedirect(maxRedirects, req, via)
+	}
+}
+
+func checkRedirect(maxRedirects int, req *http.Request, via []*http.Request) error {
+	origin := req.URL
+	if len(via) > 0 && via[0].URL != nil {
+		origin = via[0].URL
+	}
+
+	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) ||
+		!strings.EqualFold(req.URL.Host, origin.Host) {
+		return fmt.Errorf("%w: cross-origin redirect to %s", ErrRedirectRefused, req.URL.String())
+	}
+
+	if len(via) > maxRedirects {
+		return fmt.Errorf(
+			"%w: too many redirects (%d > %d)",
+			ErrRedirectRefused,
+			len(via),
+			maxRedirects,
+		)
+	}
+
+	return nil
+}
+
+func probeEndpoint(ctx context.Context, cli *http.Client, endpoint Endpoint) error {
+	for _, port := range []int{endpoint.API, endpoint.WEB} {
+		uri := endpoint.buildURI(port, defaultPath)
+
+		// One shared budget bounds the whole startup. Once it is gone,
+		// do not mislabel the remaining endpoints as unreachable.
+		if ctx.Err() != nil {
+			log.Printf("startup probe budget exhausted, skipping %s", uri)
+
+			break
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+		if err != nil {
+			return fmt.Errorf("could not prepare request(%s): %w", uri, err)
+		}
+
+		var res *http.Response
+		if res, err = cli.Do(req); err != nil {
+			log.Printf(
+				"endpoint unreachable at startup, will retry on next poll (%s): %s",
+				uri,
+				err,
+			)
+
+			continue
+		}
+
+		status := res.StatusCode
+		if err = res.Body.Close(); err != nil {
+			log.Printf("could not close response body (%s): %s", uri, err)
+		}
+		// 4xx on the WEB port is normal (it is not the rawdata API), but a
+		// 5xx means the peer is broken -- it must be logged as such.
+		if status >= http.StatusInternalServerError {
+			log.Printf(
+				"endpoint unhealthy at startup (HTTP %d), will retry on next poll (%s)",
+				status,
+				uri,
+			)
+		}
+	}
+
+	return nil
+}
+
 func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 	ctx, cancel := context.WithTimeout(top, c.ConnTimeout)
 	defer cancel()
 
 	out := make([]*Client, 0, len(c.Endpoints))
 	for _, endpoint := range c.Endpoints {
-		cli := new(http.Client)
-		if endpoint.TLS != nil && endpoint.TLS.IgnoreInsecure {
-			// Clone the default transport instead of building a bare one: the
-			// latter silently drops HTTP/2, proxy settings, connection pooling
-			// and timeouts that Traefik relies on.
-			transport := http.DefaultTransport.(*http.Transport).Clone()
-			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402
-			cli.Transport = transport
+		transport := newTransport(endpoint)
+		cli := &http.Client{
+			Transport:     transport,
+			CheckRedirect: redirectPolicy(c.redirects()),
+		}
+
+		// A leaf's web port legitimately answers an http request with an
+		// https redirect, so probes read the 3xx instead of following it.
+		probe := &http.Client{
+			Transport: transport,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 
 		// The reachability probe is diagnostic only. An endpoint that is down
@@ -111,52 +325,15 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 		// leaves Traefik with no provider at all -- and because Traefik does not
 		// retry a provider that failed to start, every endpoint stays unrouted
 		// until Traefik itself is restarted.
-		var err error
-		for _, port := range []int{endpoint.API, endpoint.WEB} {
-			uri := endpoint.buildURI(port, defaultPath)
-
-			// One shared budget bounds the whole startup. Once it is gone,
-			// do not mislabel the remaining endpoints as unreachable.
-			if ctx.Err() != nil {
-				log.Printf("startup probe budget exhausted, skipping %s", uri)
-				break
-			}
-
-			var req *http.Request
-			if req, err = http.NewRequestWithContext(ctx, http.MethodGet, uri, nil); err != nil {
-				return nil, fmt.Errorf("could not prepare request(%s): %w", uri, err)
-			}
-
-			var res *http.Response
-			if res, err = cli.Do(req); err != nil {
-				log.Printf(
-					"endpoint unreachable at startup, will retry on next poll (%s): %s",
-					uri,
-					err,
-				)
-
-				continue
-			}
-
-			status := res.StatusCode
-			if err = res.Body.Close(); err != nil {
-				log.Printf("could not close response body (%s): %s", uri, err)
-			}
-			// 4xx on the WEB port is normal (it is not the rawdata API), but a
-			// 5xx means the peer is broken -- it must be logged as such.
-			if status >= http.StatusInternalServerError {
-				log.Printf(
-					"endpoint unhealthy at startup (HTTP %d), will retry on next poll (%s)",
-					status,
-					uri,
-				)
-			}
+		if err := probeEndpoint(ctx, probe, endpoint); err != nil {
+			return nil, err
 		}
 
 		out = append(out, &Client{
-			Client:   cli,
-			endpoint: endpoint,
-			resolver: c.TLSResolver,
+			Client:           cli,
+			endpoint:         endpoint,
+			resolver:         c.TLSResolver,
+			maxResponseBytes: c.responseBytes(),
 		})
 	}
 
