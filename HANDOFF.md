@@ -3,7 +3,7 @@
 ## 1. Gdzie jest
 
 - **Fork lokalny:** `/home/harness/smartloft-meta/traefik-provider-fork`
-- **Branch:** `v0.3.1-swx.1`, HEAD `10aed91` (N1 + N3/N4); na produkcji działa `c0102d6` (wdrożone 01:40 UTC, §9/§11). Nowy kod **nie wdrożony** — §12.
+- **Branch roboczy:** `feat/yaegi-v2`, HEAD `e8989b4` (Yaegi v2 + CI; actionlint, golangci-lint 0 issues, go vet/test OK). Osobny branch CI: `ci/update-workflow` @`2b070e4` w worktree, niepushowany. Produkcja: kod `10aed91` + manifest v2 z `feat/yaegi-v2`, Traefik 3.8.0 — §12/§14.
 - **GitHub fork:** https://github.com/mikolaj-kow/traefik-provider (parent: `im-kulikov/traefik-provider`)
 - **Remote'y w forkach:**
   - `github` → `https://github.com/mikolaj-kow/traefik-provider.git`
@@ -119,12 +119,12 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 
 ## 11. Wdrożenie zakończone (2026-11-29, zgoda ownera)
 
-- Na `tr-main` działa kod z `c0102d6` (rename + fail-safe + poprawka Yaegi). Backup i wynik weryfikacji w §9. Stary katalog źródłowy `smartloft/traefik-provider-fabric` oraz `backup-20261129-014011` zostawione na hoście do ewentualnego rollbacku.
+- Historycznie: `c0102d6` (rename + fail-safe + poprawka Yaegi) wdrożony 01:40 UTC; backup i wynik weryfikacji w §9. Stary katalog źródłowy `smartloft/traefik-provider-fabric` oraz `backup-20261129-014011` zostawione na hoście do ewentualnego rollbacku. **Stan obecny: kod `10aed91` + manifest Yaegi v2, Traefik 3.8.0 — §12/§14.**
 - **Rollback:** przywrócić `backup-20261129-014011/traefik.yml.template` + `docker-compose.yml` do `/opt/traefik-fabric/config/tr-main/`, `moduleName` z powrotem na `github.com/smartloft/traefik-provider-fabric`, stare źródła z `plugins-local-smartloft.tgz`, wyrenderować config przez `envsubst '$PVE_API_TOKEN $ACME_EMAIL'` z `/etc/traefik/env` i `docker compose up -d --force-recreate`.
 - Zmiana do obserwacji: przy chwilowej niedostępności *wszystkich* endpointów routery zostają (fail-safe) zamiast znikać — to zamierzone.
 - **Kolejka zaakceptowana przez ownera (jeszcze nie wdrożona):** N1 oraz N3/N4 — zaimplementowane w §12, czekają na zgodę na ponowny restart.
 
-## 12. N1 + N3/N4 (zaakceptowane przez ownera, zaimplementowane, nie wdrożone)
+## 12. N1 + N3/N4 (zaakceptowane przez ownera — wdrożone 02:28 UTC, patrz niżej)
 
 - `98d1bcc` **N1**: generowany router zachowuje `Priority` i `EntryPoints` ze źródła. Middleware'y są kopiowane razem z definicjami z `rawdata` i przywołane po nazwie bez sufiksu providera (`bao-lan-allowlist@file` → `bao-lan-allowlist@plugin-traefik-provider`); `@internal`, niezdefiniowane (foreign-provider) i duplikaty są pomijane, żeby nie wyłączyć routera. Router `-secure` dostaje `Priority` i middleware'y, ale nie `EntryPoints` (jak poprzednio). **`ruleSyntax` nie jest przekazywany** — vendored `github.com/traefik/genconf` v0.5.2 (najnowsze wydanie) nie ma tego pola w `dynamic.Router`; opisane w README.
 - `10aed91` **N3/N4**: porty walidowane `1..65535` (obie warstwy configu); `buildURI` używa `net.JoinHostPort` (IPv6 `::1` działa); przy `tls.ignoreInsecure` transport jest klonem `http.DefaultTransport` (HTTP/2, proxy, pooling zostają); probe oznaczają 5xx jako `endpoint unhealthy at startup (HTTP ...)` (4xx na `webPort` nadal OK) i nie nazywają pozostałych endpointów „unreachable" po wyczerpaniu wspólnego budżetu startowego.
@@ -141,3 +141,15 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - `defaultRuntimeVersion: v2` w static configu objąłby **oba** pluginy Yaegi (nasz i `traefik-proxmox-provider`); bezpieczniej ustawić `runtimeVersion: v2` tylko w naszym manifeście. Manifest nie może „poprosić o v1" — po wpisaniu v2 plugin zawsze używa v2.
 - v2 daje zgodność z `go build` (go/types + SSA), poprawne `reflect` (klasa błędów z `json.Marshaler`/`dynamic.JSONPayload` znika), generics/iteratory, ~2× szybsze pluginy header/regex i ograniczenia CPU/gorutyn/pamięci; koszt: ~110 ms przy pierwszym ładowaniu i ~16 MB na plugin, eksperymentalne, brak cgo/assembly.
 - Praca: 0 linii kodu; 1 linia w `.traefik.yml` + upgrade obrazu Traefika `v3.7.19` → `v3.8.0` i recreate (wymaga zgody). Reszta to weryfikacja logów/routerów.
+
+## 14. Upgrade Traefika 3.8.0 + Yaegi v2 — WYKONANY (2026-11-29, zgoda ownera)
+
+- **Źródło obrazu:** prywatny `repo.swx.smartloft.eu/smartloft/traefik` **nie ma tagu v3.8.0**, a push zwraca 401 (tylko pull). Owner wybrał `traefik:v3.8.0` z Docker Hub — pre-pull na każdym hoście przed recreatem. `traefik-fabric` @`5564710`: `config/tr-main/docker-compose.yml`, `config/tr-dmz/docker-compose.yml` i `ansible/roles/traefik_leaf/defaults/main.yml` wskazują na `traefik:v3.8.0`. Forgejo nie było ruszane.
+- **Kolejność i wyniki (backup każdego compose przed zmianą):**
+  - 6 leafów (`apps/hass/infra/mon/misc/docs`): `compose.yml.bak-<TS>` w `/opt/traefik-fabric/leaf/`, `docker compose up -d --force-recreate traefik`; wszystkie `Version: 3.8.0`, API VIP `:8080` odpowiada, 0 błędów w logach.
+  - `tr-dmz` (192.168.99.10): `docker-compose.yml.bak-20261129-025345`, recreate tylko serwisu `traefik` (crowdsec/nginx nietknięte), healthy, 0 błędów, publiczne hosty z tr-main = 301.
+  - `tr-main` (192.168.75.50): `docker-compose.yml.bak-20261129-025431`, recreate z manifestem v1 → healthy, 36 routerów / 2 `@plugin`, 0 błędów, `verify OK`.
+- **Yaegi v2 na `tr-main`:** backup źródeł `plugin-before-v2-20261129-025502.tgz` w `backup-20261129-022804/`, rsync kodu z brancha `feat/yaegi-v2`, recreate → `Plugins loaded` bez błędów, **36 routerów / 2 `@plugin`**, 0 × `level=error`, 0 × `budget`/`maxgoroutine`/`panic`, 0 × `Timeout while stopping`, `verify OK`, smoke `repo/trek/bao` = 301.
+- **CI:** branch `ci/update-workflow` @`2b070e4` (w worktree, niepushowany) — pinowane wersje akcji i narzędzi, triggeri `v0.3.1-swx.1`/`feat/**`/`ci/**`, `govulncheck` zamiast Nancy, Codecov/GoReleaser nieblokujące, job `yaegi-e2e`. Commity cherry-pickowane na `feat/yaegi-v2` (`bb752ef`, `7dedd86`, `e8989b4`). Weryfikacja: `actionlint` = 0, `golangci-lint v2.15.0` = 0 issues (cyclop podniesiony do 16, 2 golines poprawione), `go vet`/`go test` OK.
+- **Rollback v2:** przywrócić `plugin-before-v2-20261129-025502.tgz` do katalogu pluginu i recreate `tr-main` (obraz 3.8.0 zostaje). Rollback obrazu: skopiować z powrotem `docker-compose.yml.bak-*` na danym hoście, `docker compose up -d --force-recreate traefik` (wymaga pre-pull `v3.7.19` — obraz wciąż w cache).
+- **Uwaga:** `tr-pve` (75.11) i `tr-ci` (85.10) nadal na v3.7.19 — poza zakresem zgody; tr-pve pozostaje endpointem źródłowym pluginu i działa poprawnie.
