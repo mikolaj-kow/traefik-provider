@@ -3,7 +3,8 @@
 ## 1. Gdzie jest
 
 - **Fork lokalny:** `/home/harness/smartloft-meta/traefik-provider-fork`
-- **Branch roboczy:** `feat/yaegi-v2`, HEAD `e8989b4` (Yaegi v2 + CI; actionlint, golangci-lint 0 issues, go vet/test OK). Osobny branch CI: `ci/update-workflow` @`2b070e4` w worktree, niepushowany. Produkcja: kod `10aed91` + manifest v2 z `feat/yaegi-v2`, Traefik 3.8.0 — §12/§14.
+- **Release:** tag `v0.3.1-swx.1` → commit `65543bb` (`main` i `v0.3.1-swx.1` na GitHubu wskazują na ten sam merge commit z PR #1) — §15.
+- **Branch roboczy:** `feat/yaegi-v2`, HEAD `9a5b750` (merge brancha `ci/update-workflow`; zawartość identyczna ze sprawdzonym `7abc411`). Produkcja: kod `10aed91` + manifest v2, Traefik 3.8.0 — §12/§14.
 - **GitHub fork:** https://github.com/mikolaj-kow/traefik-provider (parent: `im-kulikov/traefik-provider`)
 - **Remote'y w forkach:**
   - `github` → `https://github.com/mikolaj-kow/traefik-provider.git`
@@ -153,3 +154,13 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - **CI:** branch `ci/update-workflow` @`2b070e4` (w worktree, niepushowany) — pinowane wersje akcji i narzędzi, triggeri `v0.3.1-swx.1`/`feat/**`/`ci/**`, `govulncheck` zamiast Nancy, Codecov/GoReleaser nieblokujące, job `yaegi-e2e`. Commity cherry-pickowane na `feat/yaegi-v2` (`bb752ef`, `7dedd86`, `e8989b4`). Weryfikacja: `actionlint` = 0, `golangci-lint v2.15.0` = 0 issues (cyclop podniesiony do 16, 2 golines poprawione), `go vet`/`go test` OK.
 - **Rollback v2:** przywrócić `plugin-before-v2-20261129-025502.tgz` do katalogu pluginu i recreate `tr-main` (obraz 3.8.0 zostaje). Rollback obrazu: skopiować z powrotem `docker-compose.yml.bak-*` na danym hoście, `docker compose up -d --force-recreate traefik` (wymaga pre-pull `v3.7.19` — obraz wciąż w cache).
 - **Uwaga:** `tr-pve` (75.11) i `tr-ci` (85.10) nadal na v3.7.19 — poza zakresem zgody; tr-pve pozostaje endpointem źródłowym pluginu i działa poprawnie.
+
+## 15. Release v0.3.1-swx.1 — WYKONANY (2026-11-29, zgoda ownera)
+
+- **Połączenie branchy:** `ci/update-workflow` (`2b070e4`) wmerge'owany do `feat/yaegi-v2` commitem `9a5b750` (`--no-ff`; diff względem `7abc411` pusty — zmieniła się tylko historia, nie zawartość). Obie linie rozwoju są od teraz jednym branchem.
+- **PR:** utworzony i zmerge'owany **PR #1** `feat/yaegi-v2` → `main` na GitHubu (`https://github.com/mikolaj-kow/traefik-provider/pull/1`), merge commit `65543bbb8a8add8dbddbe69da54d870d841e8eba`. Przed PR-em na forkach nie było żadnego otwartego PR-a.
+- **Tag:** adnotowany `v0.3.1-swx.1` (obiekt `b518d3e`, wskazuje na `65543bb`) — wypchnięty na GitHub. Nazwa tagu odpowiada nazwie brancha produkcyjnego; przy operacjach lokalnych trzeba używać w pełni kwalifikowanych refspeców (`refs/heads/v0.3.1-swx.1`, `refs/tags/v0.3.1-swx.1`), bo `git` zgłasza ambiugalność.
+- **Stany remote (po pushu):** `main` = `v0.3.1-swx.1` = `65543bb`; `feat/yaegi-v2` = `9a5b750`; `multiple-sources` bez zmian (`acb4245`). Branch produkcyjny zsynchronizowany z releasem (fast-forward z `3b9af0d`).
+- **Zawartość tagu zweryfikowana:** `.traefik.yml` ma `runtimeVersion: v2` i `import: github.com/mikolaj-kow/traefik-provider`; `.github/workflows/go.yml` ma przypięte akcje i poprawkę `runtimeVersion` w jobie `yaegi-e2e`.
+- **CI:** po pushu uruchomiły się joby `Go` dla `feat/yaegi-v2`, PR #1, `main` i taga `v0.3.1-swx.1`. Repo nie ma sekretów Actions, więc kroki wymagające `CODECOV_TOKEN`/`GO_RELEASER_TOKEN` są pomijane przez warunki `if` — nie ma też pliku `.goreleaser.yml`, więc nie powstaje artefakt GoReleasera (sam tag nie tworzy Release z notatkami).
+- **Rollback release'u (jeśli potrzebny):** usunąć tag `v0.3.1-swx.1` i cofnąć `main`/`v0.3.1-swx.1` do `3b9af0d` na GitHubie; produkcja (Traefik 3.8.0 + Yaegi v2) nie zależy od tagu i pozostaje bez zmian.
