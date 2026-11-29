@@ -82,7 +82,7 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
    (`TCPMSS --set-mss 1300`, persistentne przez `if-up.d`). Endpoint `80.50`
    przywrócony w `config/tr-main/traefik.yml`; po recreacie 42 routerów,
    8 `@plugin`, `bao.swx` = 200. Docelowo: wirtualizacja routera i jumbo end-to-end.
-7. **Wdrożenie kodu z `c0102d6` na `tr-main` — CZEKA NA WYRAŹNĄ ZGODĘ OWNERA** (kroki w §9/§11). Nie restartować bez potwierdzenia.
+7. ~~Wdrożenie kodu z `c0102d6` na `tr-main`~~ — **ZROBIONE 2026-11-29 za zgodą ownera**, szczegóły w §9/§11.
 
 ## 8. Czego NIE dotykać bez zgody
 
@@ -96,11 +96,13 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - **Zgoda ownera:** wyrównać `moduleName`/`package` z nazwą repo (`mikolaj-kow/traefik-provider`).
 - W kodzie: `go.mod` → `module github.com/mikolaj-kow/traefik-provider`; root `package traefik_provider`; importy wewnętrzne → `github.com/mikolaj-kow/traefik-provider/internal`; `.traefik.yml` (`import:`) i README zaktualizowane. `vendor/` bez zmian — nie zawiera ścieżki własnego modułu.
 - **Weryfikacja lokalna:** gofmt / `go vet ./...` / `go test ./...` OK.
-- **NIE WDROŻONE na hostach.** Wdrożenie wymaga świadomego restartu i backupu wg §4–5:
+- **WDROŻONE 2026-11-29 01:40 UTC na `tr-main` (za zgodą ownera).** Backup: `/opt/traefik-fabric/config/tr-main/backup-20261129-014011/` (template + rendered static config, compose, stary katalog źródłowy `.tgz`, rawdata-before.json). Kroki, które zostały wykonane:
   1. Skopiować całe źródła (**z `vendor/`**, bez `.git`) do `/opt/traefik-fabric/config/tr-main/plugins-local/src/github.com/mikolaj-kow/traefik-provider/` na 75.50.
   2. W `config/tr-main/traefik.yml` zmienić `experimental.localPlugins.traefik-provider.moduleName` na `github.com/mikolaj-kow/traefik-provider`. Klucz `providers.plugin.traefik-provider` bez zmiany.
   3. Backup static configu + compose, recreate `tr-main`, sprawdzić **42 routery (8 `@plugin`)**, 0 błędów i brak `undefined: traefik_provider` / `Timeout while stopping` w logach.
-  4. Stary katalog `.../github.com/smartloft/traefik-provider-fabric/` usunąć dopiero po potwierdzeniu działania.
+  4. Stary katalog `.../github.com/smartloft/traefik-provider-fabric/` **zostawiony na hoście** jako rollback (nie usuwać bez kolejnej decyzji).
+- **Wynik wdrożenia:** `tr-main` healthy, `Plugins loaded = [traefik-proxmox-provider, traefik-provider]`, **42 routery / 8 `@plugin`**, 0 × `level=error`, 0 × `undefined: traefik_provider`, 0 × `Timeout while stopping`, 0 × `panic in plugin routine`; smoke `repo/trek/bao` = 301 (redirect na HTTPS, zgodnie z web EP). `verify-rawdata.sh` → `verify OK` (WARN: brak pyyaml — deep-check pominięty, HOST-CONFLICT aktywny).
+- **Po drodze naprawiony stary błąd:** `verify-rawdata.sh` miał `API=http://192.168.75.10:8080`, ale EP `traefik` jest zbindowany na VIP `.50` → fałszywe `STALE` i niepotrzebny restart. Poprawione w repo `traefik-fabric` (`218edeb`) i na hoście. Log `Failed to stop the provider: context canceled` przy restarcie jest kosmetyczny (znane zachowanie `Stop()`).
 - Yaegi wyprowadza pakiet z ostatniego segmentu `moduleName` (`-` → `_`) → `traefik_provider`, zgodne z nowym `package`.
 
 ## 10. Fail-safe snapshot + hardening (2026-11-29)
@@ -115,9 +117,9 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
 - **Regresja pod Yaegi wykryta i naprawiona w `c0102d6`.** Hardening z `977c807` działał w testach Go, ale pod interpreterem Yaegi v1 (Traefik 3.7.19) nie publikował routerów i wieszał shutdown. Dwie niezależne przyczyny: (1) `run.Go(func(context.Context) error {...})` — nienazwany parametr nie dostaje slotu w ramce Yaegi, pierwszy argument nadpisuje metodę `cli.FetchRaw` i gorutyna fetchu nigdy nie startuje; (2) `select { case out <- payload }` z `dynamic.JSONPayload` na `chan<- json.Marshaler` — `reflect.Select` Yaegi odrzuca typ zinterpretowany. Naprawa: nazwać parametr `ctx` i wprowadzić `var marshaler json.Marshaler = payload` przed `select`. Cała logika fail-safe (M1–M4, N5) zostaje nienaruszona; `routine.go` i `internal/client.go` bez zmian. Reproducer i instrumentacja w `/tmp/yrepro`, fix referencyjny `/tmp/tp-fix2`.
 - **Weryfikacja finalnego kodu:** `go vet`, `go test -count=5 ./...`, E2E normalny i fail-safe (§6) — przechodzą. `go test -race` przechodzi na `tr-ci.lan` (§6).
 
-## 11. Punkt decyzji: wdrożenie (CZEKA NA OWNERA)
+## 11. Wdrożenie zakończone (2026-11-29, zgoda ownera)
 
-- Kod jest gotowy: `c0102d6` zawiera rename + fail-safe + poprawkę Yaegi. **Nic z tego nie jest na hostach swx.** Produkcja wciąż działa na starym kodzie i jest zdrowa (42 routery, 8 `@plugin`).
-- Owner nie wyraził jeszcze zgody na restart `tr-main`. Kroki: dokładnie §9 (z poprawioną liczbą routerów 42/8), z tym że źródła do skopiowania to stan z `c0102d6` (nie `89d4f77`).
-- Po recreacie sprawdzić w logach: brak `undefined: traefik_provider`, brak `Timeout while stopping`, brak `panic in plugin routine`; w `/api/rawdata` 42 routery / 8 `@plugin`. W razie problemów rollback = poprzedni static config + poprzedni katalog źródeł z backupu (§5.2).
+- Na `tr-main` działa kod z `c0102d6` (rename + fail-safe + poprawka Yaegi). Backup i wynik weryfikacji w §9. Stary katalog źródłowy `smartloft/traefik-provider-fabric` oraz `backup-20261129-014011` zostawione na hoście do ewentualnego rollbacku.
+- **Rollback:** przywrócić `backup-20261129-014011/traefik.yml.template` + `docker-compose.yml` do `/opt/traefik-fabric/config/tr-main/`, `moduleName` z powrotem na `github.com/smartloft/traefik-provider-fabric`, stare źródła z `plugins-local-smartloft.tgz`, wyrenderować config przez `envsubst '$PVE_API_TOKEN $ACME_EMAIL'` z `/etc/traefik/env` i `docker compose up -d --force-recreate`.
 - Zmiana do obserwacji: przy chwilowej niedostępności *wszystkich* endpointów routery zostają (fail-safe) zamiast znikać — to zamierzone.
+- **Kolejka zaakceptowana przez ownera (jeszcze nie wdrożona):** N1 (przekazywanie `Priority`/`RuleSyntax`/middlewares/`EntryPoints`) oraz N3/N4 (IPv6 w `buildURI`, clone `DefaultTransport`, status HTTP w probe). Wymagają własnego przeglądu, testów E2E i osobnej zgody na ponowny restart.
