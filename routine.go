@@ -2,6 +2,7 @@ package traefik_provider
 
 import (
 	"context"
+	"fmt"
 	"sync"
 )
 
@@ -33,11 +34,19 @@ func newRunner(top context.Context) Routine {
 func (r *routine) Go(handle func(context.Context) error) {
 	r.Add(1)
 	go func() {
+		// Done must run even when a handler panics, otherwise Wait() -- and
+		// therefore the provider's Stop() -- hangs forever. A panic must also
+		// cancel the poll instead of being silently lost inside a goroutine.
+		defer r.WaitGroup.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.Do(func() { r.cancel(fmt.Errorf("panic in plugin routine: %v", rec)) })
+			}
+		}()
+
 		if err := handle(r.Context); err != nil {
 			r.Do(func() { r.cancel(err) })
 		}
-
-		r.WaitGroup.Done()
 	}()
 }
 

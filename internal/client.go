@@ -66,15 +66,22 @@ func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configurat
 	endpoint := c.Endpoint()
 
 	var output dynamic.Configuration
+	if res == nil || res.HTTP == nil {
+		return &output
+	}
+
 	for key, item := range res.HTTP.Routers {
-		if strings.HasSuffix(key, "@internal") {
+		if item == nil || strings.HasSuffix(key, "@internal") {
 			continue
 		}
 
 		name := PrepareName(strings.Split(key, "@")[0], endpoint)
 
 		service, ok := res.HTTP.Services[key]
-		if !ok {
+		// genconf services may be weighted/mirroring/failover with no
+		// loadBalancer at all. Dereferencing it unconditionally panicked the
+		// whole Traefik process on such a router.
+		if !ok || service == nil || service.LoadBalancer == nil {
 			continue
 		}
 
@@ -127,7 +134,7 @@ func (c *Client) FetchRaw(ctx context.Context, out chan<- *dynamic.Configuration
 	var res *dynamic.Configuration
 	if res, err = c.httpCall(ctx); err != nil {
 		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), err)
-	} else if len(res.HTTP.Routers) > 0 && len(res.HTTP.Services) > 0 {
+	} else if res != nil && res.HTTP != nil && len(res.HTTP.Routers) > 0 && len(res.HTTP.Services) > 0 {
 		c.emit(ctx, out, c.prepareResponse(res))
 
 		return nil

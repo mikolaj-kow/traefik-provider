@@ -91,3 +91,13 @@ Przy łączeniu PR-ów: w `FetchRaw` zachowano error wrapping z `acb4245` (`(cli
   3. Backup static configu + compose, recreate `tr-main`, sprawdzić 38 routerów (4 `@plugin`), 0 błędów i brak `undefined: traefik_provider` w logach.
   4. Stary katalog `.../github.com/smartloft/traefik-provider-fabric/` usunąć dopiero po potwierdzeniu działania.
 - Yaegi wyprowadza pakiet z ostatniego segmentu `moduleName` (`-` → `_`) → `traefik_provider`, zgodne z nowym `package`.
+
+## 10. Fail-safe snapshot + hardening (2026-11-29)
+
+- **M1:** deadline pojedynczego fetchu to teraz `ConnTimeout`, nie `PollInterval`; agregator żyje na kontekście `top`. Przy niepełnym poll-u albo gdy żaden endpoint nie odpowiedział, provider publikuje ostatni pełny snapshot (`lastGood`) zamiast okrojonego/pustego. Pierwszy poll bez danych nadal publikuje `{}` (zgodnie ze starymi testami).
+- **M2:** nil-guards w `prepareResponse` (`res`, `res.HTTP`, router, `service`, `service.LoadBalancer`) i w `FetchRaw` — serwis `weighted`/`mirroring`/`failover` nie crashuje już całego Traefika.
+- **M3:** `routine.Go` ma `defer Done()` + `recover` — panika w gorutynie nie wiesza `Stop()`/`Wait()`, tylko canceluje poll.
+- **M4:** wysyłka do `out` przez `select` na `top.Done()` — zablokowany konsument nie zatrzymuje pollingu.
+- **N5:** `provideOnce` — powtórne `Provide()` nie uruchamia drugiej pętli.
+- Testy: `provider_resilience_test.go`, `internal/nilguard_test.go`; `gofmt`/`go vet`/`go test -count=10 ./...` OK.
+- **Zmiana zachowania do obserwacji:** przy chwilowej niedostępności *wszystkich* endpointów routery `@plugin` zostają (ostatni snapshot) zamiast znikać. Celowe (fail-safe); w logach pojawia się `keeping last known configuration`. `go test -race` nadal do uruchomienia poza harnessem.
