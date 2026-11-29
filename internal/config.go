@@ -220,7 +220,9 @@ func ValidateEndpoint(host string, port int) (string, error) {
 // point the source router uses (and, for source routers without entry points,
 // on all of them). A non-empty list needs a resolver: otherwise the plugin
 // would silently skip every -secure router and leave plain HTTP on the
-// requested entry point.
+// requested entry point. The resolver must be non-empty: an empty string
+// produces a -secure router with tls.certResolver: "" and the same silent
+// failure.
 func ValidateSecureEntryPoints(points []string, resolver *string) error {
 	const pattern = `^[A-Za-z0-9_-]+$`
 
@@ -231,8 +233,8 @@ func ValidateSecureEntryPoints(points []string, resolver *string) error {
 		}
 	}
 
-	if len(points) > 0 && resolver == nil {
-		return errors.New("secureEntryPoints requires tlsResolver")
+	if len(points) > 0 && (resolver == nil || *resolver == "") {
+		return errors.New("secureEntryPoints requires a non-empty tlsResolver")
 	}
 
 	return nil

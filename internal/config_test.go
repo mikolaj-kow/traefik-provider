@@ -136,7 +136,13 @@ func TestConfig_s4Validation(t *testing.T) {
 
 	cfg = base()
 	cfg.SecureEntryPoints = []string{"websecure"}
-	require.ErrorContains(t, cfg.Validate(), "secureEntryPoints requires tlsResolver")
+	require.ErrorContains(t, cfg.Validate(), "secureEntryPoints requires a non-empty tlsResolver")
+
+	emptyResolver := ""
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"websecure"}
+	cfg.TLSResolver = &emptyResolver
+	require.ErrorContains(t, cfg.Validate(), "secureEntryPoints requires a non-empty tlsResolver")
 
 	resolver := "s4resolver"
 	cfg = base()

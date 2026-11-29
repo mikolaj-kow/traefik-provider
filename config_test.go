@@ -547,7 +547,13 @@ func TestConfig_s4OptionValidation(t *testing.T) {
 
 	cfg = base()
 	cfg.SecureEntryPoints = []string{"websecure"}
-	require.ErrorContains(t, cfg.validate(), "secureEntryPoints requires tlsResolver")
+	require.ErrorContains(t, cfg.validate(), "secureEntryPoints requires a non-empty tlsResolver")
+
+	emptyResolver := ""
+	cfg = base()
+	cfg.SecureEntryPoints = []string{"websecure"}
+	cfg.TLSResolver = &emptyResolver
+	require.ErrorContains(t, cfg.validate(), "secureEntryPoints requires a non-empty tlsResolver")
 
 	resolver := "s4resolver"
 	cfg = base()
@@ -558,4 +564,8 @@ func TestConfig_s4OptionValidation(t *testing.T) {
 	cfg = base()
 	cfg.TLSResolver = &resolver
 	require.NoError(t, cfg.validate(), "resolver alone stays optional")
+
+	cfg = base()
+	require.NoError(t, cfg.validate(),
+		"no secureEntryPoints and no resolver keeps the old behaviour")
 }
