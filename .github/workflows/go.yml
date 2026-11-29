@@ -218,3 +218,55 @@ jobs:
 
           echo "OK: $(jq -r '.routers | keys[] | select(endswith("@plugin-traefik-provider"))' \
             "$RUNNER_TEMP/after.json" | paste -sd, -)"
+
+  # S5: scenariusze bezpieczenstwa S0-S4 pod prawdziwym Traefikiem 3.8.0
+  # (Yaegi v2) + fuzz leksera regul z S2. Harness jest w repo (e2e/), wiec
+  # kazdy run jest powtarzalny; logi trafiaja tylko do RUNNER_TEMP.
+  security-e2e:
+    name: security-e2e (Traefik v3.8.0 / Yaegi v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOFLAGS: -mod=vendor
+      TP_E2E_LOG_DIR: ${{ runner.temp }}/security-e2e-logs
+      TP_PLUGIN_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup go
+        uses: actions/setup-go@v7.1.0
+        with: { go-version: '1.25.x' }
+
+      - name: Download Traefik v3.8.0 binary
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/traefik.tar.gz" \
+            https://github.com/traefik/traefik/releases/download/v3.8.0/traefik_v3.8.0_linux_amd64.tar.gz
+          tar -xzf "$RUNNER_TEMP/traefik.tar.gz" -C "$RUNNER_TEMP" traefik
+          "$RUNNER_TEMP/traefik" version
+
+      - name: Prepare local plugin (Yaegi v2)
+        run: |
+          set -euo pipefail
+          PLUGIN=plugins-local/src/github.com/mikolaj-kow/traefik-provider
+          mkdir -p "$PLUGIN"
+          # vendor/ jest potrzebny: Yaegi stamtad laduje genconf/dynamic
+          tar --exclude=.git --exclude=plugins-local -cf - . | tar -xf - -C "$PLUGIN"
+          # Manifest v2 jest wymagany; nie robimy backportu pod Yaegi v1.
+          grep -q '^runtimeVersion: v2' "$PLUGIN/.traefik.yml"
+
+      - name: Fuzz S2 rule tokenizer
+        run: go test ./internal -run '^$' -fuzz '^FuzzCheckRule$' -fuzztime=10s
+
+      - name: Run security scenarios
+        run: |
+          set -euo pipefail
+          mkdir -p "$TP_E2E_LOG_DIR"
+          for scenario in baseline enforce warn tls-auth badpin noauth insecure panic stale secure; do
+            echo "===== security scenario: $scenario ====="
+            TRAEFIK_BIN="$RUNNER_TEMP/traefik" bash e2e/run.sh "$scenario"
+          done
+
+      - name: Audit E2E logs (guardrails, secrets, Stop)
+        run: bash e2e/audit.sh "$TP_E2E_LOG_DIR"

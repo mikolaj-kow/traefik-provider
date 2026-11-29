@@ -10,11 +10,17 @@ the configuration into the current instance.
 
 - [Features](#features)
 - [Installation](#installation)
+- [Runtime (Yaegi v2)](#runtime-yaegi-v2)
 - [Configuration](#configuration)
    - [Endpoint Object](#endpoint-object)
+   - [Hardening options (S0–S4)](#hardening-options-s0s4)
+- [Security](#security)
+- [Breaking changes](#breaking-changes)
 - [Use Case](#use-case)
    - [🏡 Example: Distributed HomeLab with Multiple Docker Hosts](#-example-distributed-homelab-with-multiple-docker-hosts)
    - [✅ Perfect for:](#-perfect-for)
+- [Relation to upstream](#relation-to-upstream)
+- [Version](#version)
 - [License](#license)
 
 ## Features
@@ -25,6 +31,9 @@ the configuration into the current instance.
 * Integrates with existing TLS resolvers
 
 ## Installation
+
+Requires **Traefik >= 3.8.0** (Yaegi v2, see [Runtime](#runtime-yaegi-v2)).
+Earlier Traefik versions are not supported by this branch.
 
 To use this provider plugin:
 
@@ -55,9 +64,9 @@ To use this provider plugin:
             - host: localhost
               apiPort: 8080
               webPort: 5180
-              # if you use HTTPS
+              # if you use HTTPS with a self-signed leaf, pin it:
               tls:
-                ignoreInsecure: true
+                pinSha256: "<64 hex chars>"
     ```
 
 ## Runtime (Yaegi v2)
@@ -70,12 +79,60 @@ supported by this branch.
 
 ## Configuration
 
-| Key            | Type   | Default | Description                            |
-| -------------- | ------ | ------- | -------------------------------------- |
-| `pollInterval` | string | "5s"    | Time between syncs with remote Traefik |
-| `connTimeout`  | string | "15s"   | Connection timeout when polling remote |
-| `tlsResolver`  | string |         | Optional name of the TLS cert resolver |
-| `endpoints`    | list   |         | List of remote Traefik endpoints       |
+### Hardening options (S0–S4)
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `pollInterval` | string | `"5s"` | Time between syncs with a remote Traefik (minimum `1s`) |
+| `connTimeout` | string | `"15s"` | Per-request timeout while polling (minimum `100ms`) |
+| `maxResponseBytes` | int | `33554432` (32 MiB) | Limit of the `/api/rawdata` body (64 KiB–1 GiB) |
+| `maxRedirects` | int | `2` | Same-origin redirects; explicit `0` disables them (maximum `10`) |
+| `passthroughMiddlewares` | list | safe built-in allowlist | Middleware types copied from the leaf; unknown type or duplicate is a startup error |
+| `policy` | object | `off` | Publication policy: `mode`, `allowedHosts`, `allowedHostRegexp`, `allowedEntryPoints`, `requireHost`, `maxPriority`, `maxRouters` (500) |
+| `tls` | object | none | Leaf identity: `pinSha256`, `ca`/`caFile`, `serverName`, `cert`/`key` (+ `File`/`Env`), `insecureSkipVerify` (alias `ignoreInsecure`) |
+| `auth` | object | none | Request authentication: `basic`, `bearer`, `header` (each with an `...Env` variant for secrets) |
+| `tlsResolver` | string | none | Cert resolver used by routers created for `secureEntryPoints` |
+| `secureEntryPoints` | list | `[]` | Entry points that get an additional TLS-terminating `-secure` router |
+| `staleTimeout` | string | `""` (disabled) | How long to keep the last accepted snapshot after an endpoint disappears; expiry withdraws routers explicitly (maximum `24h`) |
+| `endpoints` | list | none | Up to 64 remote Traefik endpoints; `policy`, `tls` and `auth` may be overridden per endpoint |
+
+Example with hardening enabled (start with `warn`, then switch to `enforce`):
+
+```yaml
+providers:
+  plugin:
+    traefik-provider:
+      pollInterval: "5s"
+      connTimeout: "15s"
+      maxResponseBytes: 65536
+      maxRedirects: 0
+      passthroughMiddlewares: ["ipAllowList", "headers", "rateLimit"]
+      policy:
+        mode: warn                # off | warn | enforce
+        allowedHosts: ["*.example.com"]
+        allowedEntryPoints: ["web", "websecure"]
+        requireHost: true
+        maxPriority: 100
+        maxRouters: 500
+      tls:
+        pinSha256: "<64 hex chars>"  # pin OR caFile+serverName, never both
+      auth:
+        header:
+          name: X-Provider-Token
+          valueEnv: TP_PROVIDER_TOKEN
+      tlsResolver: letsencrypt
+      secureEntryPoints: ["websecure"]
+      staleTimeout: "10s"
+      endpoints:
+        - host: 127.0.0.1
+          apiPort: 8080
+          webPort: 5180
+```
+
+The `policy`, `tls` and `auth` blocks of an endpoint **replace** the global
+block; they are not merged. If no policy block is present, `mode` is `off` and
+no filtering happens. See [SECURITY.md](SECURITY.md) for the threat model,
+defaults, fail-safe behaviour, limitations and a step-by-step rollout guide.
 
 ### Endpoint Object
 
@@ -85,19 +142,49 @@ Each endpoint in `endpoints` should include:
 - host: 127.0.0.1
   apiPort: 8080
   webPort: 80
-  # if you use HTTPS
+  # HTTPS with a self-signed leaf: pin the leaf certificate (preferred),
+  # or use caFile + serverName. Do not rely on ignoreInsecure in production:
+  # it disables verification and emits a WARN at startup.
   tls:
-    ignoreInsecure: true
+    pinSha256: "<64 hex chars>"
+  auth:
+    bearer:
+      tokenEnv: TP_LEAF_TOKEN
+  policy:
+    mode: enforce
+    allowedHosts: ["*.example.com"]
 ```
 
 * `host`: IP or hostname of the remote Traefik
 * `apiPort`: Port used to fetch `/api/rawdata`
 * `webPort`: Port used for service routing
-* `tls.ignoreInsecure`: should be true, if you use HTTPS between public and private traefik, but need self-signed certs
+* `tls.ignoreInsecure`: legacy alias of `tls.insecureSkipVerify` — verification
+  off, no response integrity; use `pinSha256` or `caFile` instead
 
 Ports must be in `1..65535`; IPv6 literals (for example `::1`) are supported.
 Startup probes are diagnostic only: a `4xx` on `webPort` is normal, a `5xx` is
 logged as unhealthy, and any endpoint is retried on the next poll.
+
+## Security
+
+Hardening from S0–S4 (fetch limits and host validation, middleware namespaces
+and publication policy, TLS identity and request authentication, resilience and
+stale handling) is documented in [SECURITY.md](SECURITY.md), including the
+fail-safe rule for rejected snapshots and the known limitations.
+
+The `security-e2e` CI job runs the committed harness in [`e2e/`](e2e/README.md)
+against a real Traefik v3.8.0 / Yaegi v2 binary: baseline, enforced and warned
+policy, bad TLS pin, missing auth, insecure TLS, panic recovery, stale
+withdrawal and secure entry points, plus a short fuzz run of the S2 rule lexer.
+
+## Breaking changes
+
+Middleware names are now namespace-qualified per endpoint (S1). A leaf
+middleware `bao-lan-allowlist@file` from `127.0.0.1:8080` is published as
+`bao-lan-allowlist-127_0_0_1__8080`, and router references are rewritten to
+match. Configurations on the hub that referenced the old bare names must be
+updated. Passthrough is limited to the types in `passthroughMiddlewares`;
+unknown types and duplicates fail at startup instead of being silently copied.
 
 ## Use Case
 
@@ -142,6 +229,26 @@ router on the destination. `ruleSyntax` is **not** propagated: the vendored
 - Running isolated workloads in different zones while maintaining a **centralized entry point**
 
 With this setup, your reverse proxy becomes **truly decentralized**, while remaining **centrally manageable**.
+
+## Relation to upstream
+
+This repository is a fork of `im-kulikov/traefik-provider`. It keeps its own
+`endpoints` model and the `providers.plugin.traefik-provider` key (which gives
+routers their `@plugin` suffix). There has been no contact with the upstream
+maintainer so far. The intended next step is to propose this hardening work
+upstream **as v2** — with `runtimeVersion: v2`, Traefik 3.8.0+ and no backport
+to Yaegi v1. The test-only `panicProbe` hook is removed before that PR.
+
+Use `experimental.localPlugins` only: adding an
+`experimental.plugins.traefik-provider` entry as well downloads the upstream
+module under the same plugin name and collides on start.
+
+## Version
+
+The work in progress is intended for **v0.5.0**. At this point it is prepared
+locally only: no tag, no release and no push have been made, and publishing
+requires the owner's approval. The current released version remains v0.4.0
+(Yaegi v2).
 
 ## License
 

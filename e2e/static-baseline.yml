@@ -1,0 +1,20 @@
+api:
+  insecure: true
+  dashboard: false
+entryPoints:
+  traefik: {address: ":8080"}
+  web: {address: ":5180"}
+log:
+  level: DEBUG
+experimental:
+  localPlugins:
+    traefik-provider: {moduleName: github.com/mikolaj-kow/traefik-provider}
+providers:
+  file: {filename: __E2E_DIR__/dynamic.yml, watch: true}
+  plugin:
+    traefik-provider:
+      pollInterval: "1s"
+      connTimeout: "5s"
+      maxResponseBytes: 65536
+      endpoints:
+        - {host: 127.0.0.1, apiPort: 18080, webPort: 18080}
