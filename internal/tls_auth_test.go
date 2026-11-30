@@ -203,22 +203,43 @@ func TestTLS_caAndClientCertificate(t *testing.T) {
 	require.True(t, cfg.InsecureSkipVerify)
 }
 
-func TestTLS_globalBlockUsesHTTPS(t *testing.T) {
+// S6b fix regression: a tls block protects only the poll connection to the
+// API port. The published backend must stay on plain http:// because the
+// leaf's webPort speaks plain HTTP (webPort TLS is not configurable and never
+// was), and the startup probe must reach the WEB port over http as well.
+func TestTLS_apiHttpsWebHttp(t *testing.T) {
 	cfg := &Config{
 		ConnTimeout:  defaultTestConnTimeout,
 		PollInterval: defaultTestPollInterval,
 		TLS:          &TLS{PinSha256: strings.Repeat("ab", 32)},
-		Endpoints:    []Endpoint{{Host: "127.0.0.1", API: 18082, WEB: 18082}},
+		Endpoints:    []Endpoint{{Host: "127.0.0.1", API: 18082, WEB: 18080}},
 	}
 
 	clients, err := cfg.PrepareClients(t.Context())
 	require.NoError(t, err)
 	require.Len(t, clients, 1)
 	require.NotNil(t, clients[0].endpoint.TLS)
-	require.True(t, strings.HasPrefix(
-		clients[0].endpoint.buildURI(clients[0].endpoint.API, defaultRawPath),
-		"https://",
-	))
+
+	apiURI := clients[0].endpoint.buildURI(clients[0].endpoint.API, defaultRawPath)
+	webURI := clients[0].endpoint.buildURI(clients[0].endpoint.WEB, defaultPath)
+
+	// Poll side: https against the API port.
+	require.True(t, strings.HasPrefix(apiURI, "https://"),
+		"poll URI must use https: %s", apiURI)
+	// Published backend side: the same tls block must NOT change the scheme.
+	require.True(t, strings.HasPrefix(webURI, "http://"),
+		"published backend URI must use plain http: %s", webURI)
+	require.False(t, strings.HasPrefix(webURI, "https://"),
+		"published backend URI must never use https: %s", webURI)
+}
+
+// Negative: without a tls block nothing upgrades to https, neither the poll
+// URI nor the published backend URI.
+func TestTLS_noBlockStaysHttp(t *testing.T) {
+	e := Endpoint{Host: "127.0.0.1", API: 18082, WEB: 18080}
+
+	require.Equal(t, "http://127.0.0.1:18082/api/rawdata", e.buildURI(e.API, defaultRawPath))
+	require.Equal(t, "http://127.0.0.1:18080/", e.buildURI(e.WEB, defaultPath))
 }
 
 func TestTLS_insecureWarning(t *testing.T) {

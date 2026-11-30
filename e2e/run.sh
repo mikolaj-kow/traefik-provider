@@ -3,9 +3,9 @@
 #
 # Usage: TRAEFIK_BIN=/path/to/traefik bash e2e/run.sh <scenario>
 # Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale
-# secure secure-eptls mtls mtls-no-cert tls-conflict middleware flapping
-# malformed-json truncated-json slow-endpoint all-down all-down-ttl warn-dedupe
-# pin-rotate
+# secure secure-eptls mtls mtls-no-cert tls-conflict tls-leaf tls-leaf-badca
+# middleware flapping malformed-json truncated-json slow-endpoint all-down
+# all-down-ttl warn-dedupe pin-rotate
 #
 # Everything generated at runtime lives in a temporary directory: no logs,
 # PIDs, keys or plugin copies are written into the repository.
@@ -26,6 +26,7 @@ fi
 WORK="$(mktemp -d)"
 MOCK_PID=""
 TRAEFIK_PID=""
+LEAF_PID=""
 
 cleanup() {
   local rc=$?
@@ -39,6 +40,10 @@ cleanup() {
   if [[ -n "$TRAEFIK_PID" ]]; then
     kill "$TRAEFIK_PID" 2>/dev/null || true
     wait "$TRAEFIK_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$LEAF_PID" ]]; then
+    kill "$LEAF_PID" 2>/dev/null || true
+    wait "$LEAF_PID" 2>/dev/null || true
   fi
   if [[ -n "$MOCK_PID" ]]; then
     kill "$MOCK_PID" 2>/dev/null || true
@@ -112,6 +117,40 @@ gen_mtls() {
   export TP_CA TP_CLIENT_CERT TP_CLIENT_KEY TP_SERVER_NAME
 }
 
+# S6b leaf simulation: a private CA and a CA-signed server leaf whose only
+# identity is a bare IP address (SAN IP:127.0.0.1). A Go client dialing an IP
+# address never sends SNI, so the leaf Traefik must serve this certificate
+# from its default certificate store and the plugin must verify it by
+# serverName=IP alone. Everything is generated into WORK and never committed.
+gen_leaf_certs() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/leaf-ca-key.pem" -out "$WORK/leaf-ca.pem" \
+    -subj "/CN=S6b Leaf E2E CA" -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign" > /dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK/leaf-server-key.pem" -out "$WORK/leaf-server.csr" \
+    -subj "/CN=127.0.0.1" > /dev/null 2>&1
+  openssl x509 -req -in "$WORK/leaf-server.csr" \
+    -CA "$WORK/leaf-ca.pem" -CAkey "$WORK/leaf-ca-key.pem" \
+    -out "$WORK/leaf-server-cert.pem" -days 1 \
+    -extfile <(printf '%s\n' \
+      "subjectAltName=IP:127.0.0.1" \
+      "extendedKeyUsage=serverAuth") > /dev/null 2>&1
+
+  TP_CA="$WORK/leaf-ca.pem"
+  TP_SERVER_NAME="127.0.0.1"
+  export TP_CA TP_SERVER_NAME
+}
+
+# Unrelated self-signed CA for the negative scenario: chain verification must
+# fail while the handshake itself stays healthy (fail-safe, no crash).
+gen_wrong_ca() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/wrong-ca-key.pem" -out "$WORK/wrong-ca.pem" \
+    -subj "/CN=S6b Wrong E2E CA" -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign" > /dev/null 2>&1
+}
+
 # S6b EP-TLS: a private CA and a wildcard leaf that the hub serves from its
 # default certificate store. The leaf never sees ACME.
 gen_eptls_certs() {
@@ -164,6 +203,51 @@ start_tls_mock() {
   TP_TLS_MODE_FILE="$WORK/tls-cert-mode" TP_TLS_PORT=18082 \
     python3 "$E2E_DIR/tls_mock.py" > "$WORK/tls-mock.log" 2>&1 &
   MOCK_PID=$!
+}
+
+# S6b leaf simulation: a second Traefik (same pinned binary, no plugins) that
+# terminates ROUTER-level TLS on a plain entry point (:18082) and proxies
+# /api/rawdata to the plain mock. The IP-SAN certificate is served from the
+# default store: a Go client dialing an IP address sends no SNI, so this is
+# the only certificate the plugin can ever see. The access log proves the
+# poll actually traversed the leaf's TLS router.
+start_leaf() {
+  cat > "$WORK/leaf-dynamic.yml" <<EOF
+http:
+  routers:
+    leaf-api:
+      entryPoints:
+        - leaf
+      rule: "PathPrefix(\`/api/rawdata\`)"
+      service: leaf-mock
+      tls: {}
+  services:
+    leaf-mock:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:18080"
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: $WORK/leaf-server-cert.pem
+        keyFile: $WORK/leaf-server-key.pem
+EOF
+  cat > "$WORK/leaf-static.yml" <<EOF
+entryPoints:
+  leaf: {address: ":18082"}
+log:
+  level: DEBUG
+accessLog:
+  filePath: $WORK/leaf-access.log
+providers:
+  file:
+    filename: $WORK/leaf-dynamic.yml
+    watch: true
+EOF
+  ( cd "$PLUGIN_ROOT" && exec "$TRAEFIK_BIN" --configFile="$WORK/leaf-static.yml" ) \
+    > "$WORK/leaf-traefik.log" 2>&1 &
+  LEAF_PID=$!
 }
 
 prepare_plugin_root() {
@@ -223,6 +307,17 @@ wait_no_router() {
     sleep 0.25
   done
   fail "router containing '$1' is still published"
+}
+
+# S6b tls-leaf: the mock is reachable only through the leaf's TLS router, so
+# the leaf access log is the proof that the poll traversed it.
+wait_leaf_access() {
+  local i
+  for i in $(seq 1 80); do
+    grep -q 'api/rawdata' "$WORK/leaf-access.log" 2>/dev/null && return 0
+    sleep 0.25
+  done
+  fail "leaf access log shows no /api/rawdata request: poll did not traverse the TLS router"
 }
 
 wait_log() {
@@ -354,6 +449,44 @@ verify_eptls_tls() {
     "https://secure.example.com:5181/" || true)"
   [[ -n "$code" && "$code" != "000" ]] ||
     fail "no HTTP answer over the TLS entry point (code: ${code:-none})"
+}
+
+# S6b tls-leaf: the leaf must serve the IP-SAN certificate from its default
+# store when the client sends no SNI (Go never sends SNI for an IP address).
+# This is exactly the handshake the plugin's Go TLS client performs on the
+# poll, verified here independently with openssl (no -servername flag).
+verify_leaf_no_sni() {
+  local i verify subject
+  for i in $(seq 1 80); do
+    verify="$(echo | openssl s_client -connect 127.0.0.1:18082 -CAfile "$TP_CA" 2>/dev/null \
+      | grep -E 'Verify return code' || true)"
+    [[ "$verify" == *"0 (ok)"* ]] && break
+    sleep 0.25
+  done
+  [[ "$verify" == *"0 (ok)"* ]] ||
+    fail "leaf TLS did not verify against the private CA without SNI: ${verify:-no handshake}"
+
+  subject="$(echo | openssl s_client -connect 127.0.0.1:18082 -CAfile "$TP_CA" 2>/dev/null \
+    | openssl x509 -noout -subject 2>/dev/null || true)"
+  grep -q '127.0.0.1' <<<"$subject" ||
+    fail "no-SNI handshake did not get the IP-SAN default-store certificate: ${subject:-none}"
+}
+
+# S6b scheme-fix regression under Yaegi v2: while the leaf's tls block is
+# active, every published service must still target the plain-HTTP webPort.
+# The old semantics upgraded the backend scheme to https and answered the
+# whole @plugin traffic with 502s.
+assert_published_urls_http() {
+  local urls bad
+  urls="$(jq -r '[.services | to_entries[]
+      | select(.key | endswith("@plugin-traefik-provider"))
+      | .value.loadBalancer.servers[]?.url] | unique | .[]' \
+    "$WORK/api.json" 2>/dev/null || true)"
+  [[ -n "$urls" ]] || fail "no published service URLs found in rawdata"
+  bad="$(grep -- '^https://' <<<"$urls" || true)"
+  [[ -z "$bad" ]] ||
+    fail "published service URL uses https while the leaf tls block is active: $bad"
+  echo "published service URLs (must stay plain http): $urls"
 }
 
 prepare_plugin_root
@@ -525,6 +658,52 @@ case "$SCENARIO" in
     start_mtls_mock
     start_traefik
     wait_log 'mutually exclusive'
+    ;;
+  tls-leaf)
+    # S6b leaf simulation, positive case: router-level TLS on a PLAIN entry
+    # point of a second Traefik, serving an IP-SAN certificate from the
+    # default store. Go never sends SNI for an IP address, so the plugin
+    # (serverName = the bare IP, caFile = the private CA) must complete the
+    # handshake with no SNI at all and verify the default-store certificate.
+    # Also pins the S6b scheme fix under Yaegi v2: the published backend URL
+    # stays plain http:// while the leaf's tls block is active.
+    gen_leaf_certs
+    render_static leaf
+    start_plain_mock default
+    start_leaf
+    start_traefik
+    wait_api
+    verify_leaf_no_sni
+    wait_router 'whoami-127_0_0_1__18082'
+    wait_log 'poll: endpoints 1/1 reached'
+    # The only path to the mock goes through the leaf's TLS router, so its
+    # access log proves the poll traversed it (and that Traefik forwarded
+    # the auth header untouched).
+    wait_leaf_access
+    assert_published_urls_http
+    audit_secret_material
+    audit_no_panic
+    ;;
+  tls-leaf-badca)
+    # Negative case: the same leaf, but the plugin trusts the wrong CA. The
+    # handshake must fail chain verification, nothing may be published, and
+    # the provider must stay fail-safe (readable error, no crash, Traefik
+    # keeps serving its API).
+    gen_leaf_certs
+    gen_wrong_ca
+    TP_CA="$WORK/wrong-ca.pem"
+    export TP_CA
+    render_static leaf
+    start_plain_mock default
+    start_leaf
+    start_traefik
+    wait_api
+    wait_log 'certificate signed by unknown authority'
+    wait_log 'poll: endpoints 0/1 reached'
+    wait_no_router 'whoami-127_0_0_1__18082'
+    api_ready || fail "Traefik API stopped serving after failed TLS verification"
+    audit_secret_material
+    audit_no_panic
     ;;
   middleware)
     render_static baseline

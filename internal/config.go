@@ -358,7 +358,13 @@ func (e Endpoint) buildURI(port int, path string) string {
 		Path:   path,
 	}
 
-	if e.TLS != nil {
+	// TLS protects only the poll connection to the leaf's API port. The
+	// published backend always targets the leaf's plain-HTTP webPort: TLS on
+	// webPort is not configurable (and never was), so upgrading its scheme
+	// would point every published service at a plain-HTTP port with https://
+	// and answer the whole @plugin traffic with 502s. When apiPort == webPort
+	// the shared listener is treated as the API side.
+	if e.TLS != nil && port == e.API {
 		uri.Scheme = "https"
 	}
 
@@ -421,6 +427,9 @@ func probeEndpoint(
 	auth *requestAuth,
 ) error {
 	for _, port := range []int{endpoint.API, endpoint.WEB} {
+		// buildURI upgrades the scheme only for the API port, so the WEB
+		// probe always goes out over plain HTTP even when tls is configured;
+		// probing WEB over https would only add a startup failure mode.
 		uri := endpoint.buildURI(port, defaultPath)
 
 		// One shared budget bounds the whole startup. Once it is gone,
@@ -477,8 +486,9 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 	for _, endpoint := range c.Endpoints {
 		tlsCfg := c.tlsFor(endpoint)
 		authCfg := c.authFor(endpoint)
-		// buildURI derives the scheme from the endpoint block: carry a global
-		// TLS configuration onto the per-endpoint copy so polling uses https.
+		// buildURI upgrades only the API-port scheme: carry a global TLS
+		// configuration onto the per-endpoint copy so the poll uses https
+		// while published backends stay on the plain-HTTP webPort.
 		if endpoint.TLS == nil && tlsCfg != nil {
 			endpoint.TLS = tlsCfg
 		}

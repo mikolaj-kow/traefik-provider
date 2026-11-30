@@ -58,6 +58,8 @@ func TestEndpoint_buildURI_ipv6(t *testing.T) {
 
 	e.TLS = &TLS{}
 	require.Equal(t, "https://[::1]:8080/", e.buildURI(e.API, "/"))
+	// S6b fix: even with a tls block the published backend stays plain http.
+	require.Equal(t, "http://[::1]:8081/", e.buildURI(e.WEB, "/"))
 }
 
 func TestPrepareClients_probeStatus(t *testing.T) {

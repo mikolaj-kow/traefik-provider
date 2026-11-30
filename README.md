@@ -120,7 +120,7 @@ supported by this branch.
 | `maxRedirects` | int | `2` | Same-origin redirects; explicit `0` disables them (maximum `10`) |
 | `passthroughMiddlewares` | list | safe built-in allowlist | Middleware types copied from the leaf; unknown type or duplicate is a startup error |
 | `policy` | object | `off` | Publication policy: `mode`, `allowedHosts`, `allowedHostRegexp`, `allowedEntryPoints`, `requireHost`, `maxPriority`, `maxRouters` (500) |
-| `tls` | object | none | Leaf identity: `ca`/`caFile` (chain verification) **or** `pinSha256` (leaf pin) — configuring both is a startup error, one trust anchor per endpoint; `serverName`, client certificate for mTLS (`cert`/`key` + `File`/`Env`), `insecureSkipVerify` (alias `ignoreInsecure`, WARN at startup) |
+| `tls` | object | none | Leaf identity for the **poll connection to `apiPort` only** (published backends stay plain `http://` on `webPort`): `ca`/`caFile` (chain verification) **or** `pinSha256` (leaf pin) — configuring both is a startup error, one trust anchor per endpoint; `serverName` (may be a bare IP — Go sends no SNI for IPs), client certificate for mTLS (`cert`/`key` + `File`/`Env`), `insecureSkipVerify` (alias `ignoreInsecure`, WARN at startup) |
 | `auth` | object | none | Request authentication: `basic`, `bearer`, `header` (each with an `...Env` variant for secrets) |
 | `tlsResolver` | string | none | Cert resolver carried by the `-secure` routers (ACME etc.). Without it, `-secure` routers created for `secureEntryPoints` inherit the TLS of their entry point instead |
 | `secureEntryPoints` | list | `[]` | Entry points that get an additional TLS-terminating `-secure` router; works with a `tlsResolver` (explicit resolver) or without one (entry-point TLS: EP-level `http.tls` + default certificate store, e.g. a private CA or wildcard — no ACME) |
@@ -191,7 +191,8 @@ Each endpoint in `endpoints` should include:
 
 * `host`: IP or hostname of the remote Traefik
 * `apiPort`: Port used to fetch `/api/rawdata`
-* `webPort`: Port used for service routing
+* `webPort`: Port used for service routing (always published as plain
+  `http://` — the `tls` block applies to the `apiPort` poll connection only)
 * `tls.ignoreInsecure`: legacy alias of `tls.insecureSkipVerify` — verification
   off, no response integrity; use `pinSha256` or `caFile` instead
 
@@ -203,6 +204,18 @@ anchor (`ca` or `caFile` with optional `serverName`) **or** a leaf
 `pinSha256` — the pin replaces chain verification internally, so the mixture
 of both is rejected at startup with `pinSha256 and ca/caFile are mutually
 exclusive` instead of silently demoting the CA.
+
+`tls` governs **only the poll connection to `apiPort`**. It never changes the
+scheme of the published backends: every published service targets `webPort`
+over plain `http://`, because `webPort` TLS is not a plugin setting (and never
+was). Without this rule a configured `tls` block would advertise
+`https://<host>:<webPort>/` for services on a plain-HTTP port and answer the
+whole `@plugin` traffic with 502s. When leaf IPs (no DNS names) are used,
+`serverName` may be that IP: Go clients send no SNI for IP addresses, so the
+leaf must serve the matching certificate (IP SAN) from its default
+certificate store. The committed E2E scenarios `tls-leaf` (positive: poll
+succeeds and backends stay `http://`) and `tls-leaf-badca` (negative: wrong
+`caFile` fails safe) prove both paths under a real Traefik.
 
 For mutual TLS the same block carries the client identity: `certFile`/`keyFile`
 (or `cert`/`key` inline, or `certEnv`/`keyEnv`) plus `caFile`/`serverName` for
