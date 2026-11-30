@@ -336,6 +336,8 @@ middleware `bao-lan-allowlist@file` from `127.0.0.1:8080` is published as
 match. Configurations on the hub that referenced the old bare names must be
 updated. Passthrough is limited to the types in `passthroughMiddlewares`;
 unknown types and duplicates fail at startup instead of being silently copied.
+`chain` stays opt-in: it is not in the default list, because a chain copies a
+nested set of definitions, so leaves that need it name it explicitly.
 
 Since v0.6.0, `maxRouters` counts only the routers the plugin would actually
 process: routers whose bare name ends in `@internal` are skipped by the
