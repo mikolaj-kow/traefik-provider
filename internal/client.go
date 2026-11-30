@@ -35,6 +35,51 @@ type Client struct {
 	stats    PollStats
 	lastGood *dynamic.Configuration
 	goodAt   time.Time
+
+	// warns deduplicates steady-state WARN lines (see warnDedupe) so a
+	// condition that persists across polls is logged once, not per poll.
+	warns warnDedupe
+}
+
+// warnDedupe keeps steady-state WARN lines from repeating on every poll. A
+// condition is logged the first time it appears for the endpoint and again
+// only after it disappeared from a later snapshot: a leaf that stops
+// publishing a skipped router must re-arm the warning. Per-poll counts and
+// reasons stay in the DEBUG status line regardless of this dedupe.
+type warnDedupe struct {
+	mu     sync.Mutex
+	active map[string]struct{}
+}
+
+// once logs the condition unless the same key was already warned and has not
+// been pruned since. warnSeen collects every key observed while building the
+// current snapshot, so prune can forget the ones that disappeared.
+func (w *warnDedupe) once(warnSeen map[string]struct{}, key, format string, args ...any) {
+	w.mu.Lock()
+	if w.active == nil {
+		w.active = make(map[string]struct{})
+	}
+	_, dup := w.active[key]
+	w.active[key] = struct{}{}
+	if warnSeen != nil {
+		warnSeen[key] = struct{}{}
+	}
+	w.mu.Unlock()
+
+	if !dup {
+		log.Printf("WARN: "+format, args...)
+	}
+}
+
+// prune forgets keys that did not occur in the latest snapshot.
+func (w *warnDedupe) prune(warnSeen map[string]struct{}) {
+	w.mu.Lock()
+	for key := range w.active {
+		if _, ok := warnSeen[key]; !ok {
+			delete(w.active, key)
+		}
+	}
+	w.mu.Unlock()
 }
 
 // PollStats describes one endpoint's contribution to a poll. It deliberately
@@ -212,6 +257,8 @@ func copyMiddleware(
 	out *dynamic.Configuration,
 	ref, endpoint, router string,
 	allowed map[string]struct{},
+	warns *warnDedupe,
+	warnSeen map[string]struct{},
 	visiting map[string]bool,
 ) (string, bool) {
 	if ref == "" || strings.HasSuffix(ref, "@internal") {
@@ -230,8 +277,10 @@ func copyMiddleware(
 
 	typ := middlewareType(def)
 	if !policyAllows(allowed, typ) {
-		log.Printf(
-			"WARN: middleware %q type %q skipped for router %q: not in passthroughMiddlewares",
+		warns.once(
+			warnSeen,
+			"mw-skip:"+router+":"+ref,
+			"middleware %q type %q skipped for router %q: not in passthroughMiddlewares",
 			ref,
 			typ,
 			router,
@@ -245,7 +294,13 @@ func copyMiddleware(
 		return name, true
 	}
 	if visiting[ref] {
-		log.Printf("WARN: middleware chain cycle at %q for router %q", ref, router)
+		warns.once(
+			warnSeen,
+			"chain-cycle:"+router+":"+ref,
+			"middleware chain cycle at %q for router %q",
+			ref,
+			router,
+		)
 
 		return "", false
 	}
@@ -265,6 +320,8 @@ func copyMiddleware(
 				endpoint,
 				router,
 				allowed,
+				warns,
+				warnSeen,
 				visiting,
 			); ok {
 				chain.Middlewares = append(chain.Middlewares, memberName)
@@ -279,7 +336,7 @@ func copyMiddleware(
 		copied = &clone
 	case "errors":
 		var ok bool
-		if copied, ok = copyErrors(res, def, ref, endpoint, router); !ok {
+		if copied, ok = copyErrors(res, def, ref, endpoint, router, warns, warnSeen); !ok {
 			return "", false
 		}
 	}
@@ -295,11 +352,15 @@ func copyErrors(
 	res *dynamic.Configuration,
 	def *dynamic.Middleware,
 	ref, endpoint, router string,
+	warns *warnDedupe,
+	warnSeen map[string]struct{},
 ) (*dynamic.Middleware, bool) {
 	page := *def.Errors
 	if _, ok := res.HTTP.Services[page.Service]; !ok {
-		log.Printf(
-			"WARN: middleware %q errors service %q missing for router %q",
+		warns.once(
+			warnSeen,
+			"errors-missing:"+router+":"+ref,
+			"middleware %q errors service %q missing for router %q",
 			ref,
 			page.Service,
 			router,
@@ -336,13 +397,25 @@ func passMiddlewares(
 	refs []string,
 	endpoint, router string,
 	allowed map[string]struct{},
+	warns *warnDedupe,
+	warnSeen map[string]struct{},
 ) []string {
 	var names []string
 	seen := make(map[string]bool)
 	visiting := make(map[string]bool)
 
 	for _, ref := range refs {
-		name, ok := copyMiddleware(res, out, ref, endpoint, router, allowed, visiting)
+		name, ok := copyMiddleware(
+			res,
+			out,
+			ref,
+			endpoint,
+			router,
+			allowed,
+			warns,
+			warnSeen,
+			visiting,
+		)
 		if !ok || seen[name] {
 			continue
 		}
@@ -434,19 +507,35 @@ func (c *Client) buildService(service *dynamic.Service) *dynamic.Service {
 
 // rejectByPolicy logs and reports whether the router must be skipped. In warn
 // mode the reason is only logged and the router is still published.
-func (c *Client) rejectByPolicy(key string, item *dynamic.Router) bool {
+func (c *Client) rejectByPolicy(
+	key string,
+	item *dynamic.Router,
+	warnSeen map[string]struct{},
+) bool {
 	reason := c.policy.rejectRouter(item)
 	if reason == "" {
 		return false
 	}
 
 	if c.policy.mode() == policyEnforce {
-		log.Printf("WARN: router %q rejected by policy: %s", key, reason)
+		c.warns.once(
+			warnSeen,
+			"policy:"+key+":enforce:"+reason,
+			"router %q rejected by policy: %s",
+			key,
+			reason,
+		)
 
 		return true
 	}
 
-	log.Printf("WARN: router %q violates policy (warn mode, kept): %s", key, reason)
+	c.warns.once(
+		warnSeen,
+		"policy:"+key+":warn:"+reason,
+		"router %q violates policy (warn mode, kept): %s",
+		key,
+		reason,
+	)
 
 	return false
 }
@@ -523,6 +612,7 @@ func (c *Client) prepareResponseWithStats(
 	endpoint := c.Endpoint()
 	allowed := c.middlewareTypes()
 	redirectName := PrepareName("http2https", endpoint)
+	warnSeen := make(map[string]struct{})
 	keys := routerKeys(res)
 	sort.Strings(keys)
 
@@ -535,8 +625,10 @@ func (c *Client) prepareResponseWithStats(
 
 		name := PrepareName(strings.Split(key, "@")[0], endpoint)
 		if winner, ok := winners[name]; ok {
-			log.Printf(
-				"WARN: router name collision: source keys %q and %q map to %q; keeping %q (smallest source key)",
+			c.warns.once(
+				warnSeen,
+				"collision:"+name+":"+winner+":"+key,
+				"router name collision: source keys %q and %q map to %q; keeping %q (smallest source key)",
 				winner,
 				key,
 				name,
@@ -550,8 +642,23 @@ func (c *Client) prepareResponseWithStats(
 		}
 		winners[name] = key
 
-		c.copyRouter(res, &output, key, item, name, endpoint, redirectName, allowed, stats)
+		c.copyRouter(
+			res,
+			&output,
+			key,
+			item,
+			name,
+			endpoint,
+			redirectName,
+			allowed,
+			warnSeen,
+			stats,
+		)
 	}
+
+	// End of this poll's snapshot: forget warnings for conditions that are
+	// gone, so a condition that returns warns again.
+	c.warns.prune(warnSeen)
 
 	if stats != nil && output.HTTP != nil {
 		stats.Published = len(output.HTTP.Routers)
@@ -568,9 +675,10 @@ func (c *Client) copyRouter(
 	item *dynamic.Router,
 	name, endpoint, redirectName string,
 	allowed map[string]struct{},
+	warnSeen map[string]struct{},
 	stats *PollStats,
 ) {
-	if c.rejectByPolicy(key, item) {
+	if c.rejectByPolicy(key, item, warnSeen) {
 		if stats != nil {
 			stats.skip("policy")
 		}
@@ -583,8 +691,10 @@ func (c *Client) copyRouter(
 	// at all. Dereferencing it unconditionally panicked the whole Traefik
 	// process on such a router.
 	if typ := serviceType(service); typ != "" {
-		log.Printf(
-			"WARN: router %q skipped: service %q type %q cannot be copied to this provider",
+		c.warns.once(
+			warnSeen,
+			"router-skip:"+key+":"+typ,
+			"router %q skipped: service %q type %q cannot be copied to this provider",
 			key,
 			key,
 			typ,
@@ -621,7 +731,16 @@ func (c *Client) copyRouter(
 		Priority:    item.Priority,
 		EntryPoints: append([]string(nil), item.EntryPoints...),
 	}
-	passed := passMiddlewares(res, output, item.Middlewares, endpoint, key, allowed)
+	passed := passMiddlewares(
+		res,
+		output,
+		item.Middlewares,
+		endpoint,
+		key,
+		allowed,
+		&c.warns,
+		warnSeen,
+	)
 	if len(passed) > 0 {
 		router.Middlewares = append(router.Middlewares, passed...)
 	}
