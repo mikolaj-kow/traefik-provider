@@ -444,7 +444,12 @@ func probeEndpoint(
 		if err != nil {
 			return fmt.Errorf("could not prepare request(%s): %w", uri, err)
 		}
-		if auth != nil {
+		// The credential belongs to the API port only. The WEB port is not
+		// the rawdata API and is probed over plain HTTP, so a token sent
+		// there would travel in clear text to whatever listens on webPort.
+		// When both ports are equal the listener is the API's own, so that
+		// probe carries the credential as well.
+		if auth != nil && port == endpoint.API {
 			req.Header.Set(auth.name, auth.value)
 		}
 
@@ -507,6 +512,18 @@ func (c *Config) PrepareClients(top context.Context) ([]*Client, error) {
 		if tlsCfg.insecure() {
 			log.Printf(
 				"WARN: tls.insecureSkipVerify enabled for %s:%d; the response is not authenticated",
+				endpoint.Host,
+				endpoint.API,
+			)
+		}
+		// Still a startup warning and not an error: the combination is
+		// insecure, not invalid, and existing configurations must keep
+		// starting. It only stops being silent.
+		if tlsCfg.ignoresCA() {
+			log.Printf(
+				"WARN: tls.ca/caFile is ignored for %s:%d: insecureSkipVerify (or ignoreInsecure) "+
+					"skips certificate verification, so the configured CA takes no part in it; "+
+					"remove one of the two",
 				endpoint.Host,
 				endpoint.API,
 			)

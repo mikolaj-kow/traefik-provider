@@ -252,6 +252,84 @@ func TestTLS_insecureWarning(t *testing.T) {
 	require.Contains(t, logs.String(), "WARN: tls.insecureSkipVerify enabled")
 }
 
+// A7: a CA configured together with insecureSkipVerify/ignoreInsecure is
+// never consulted, because InsecureSkipVerify skips the verification that
+// would read RootCAs. The combination is insecure, not invalid: it still
+// starts, exactly as before, but it is no longer silent.
+func TestTLS_caIgnoredUnderInsecureWarning(t *testing.T) {
+	certPEM, _, _ := s3Cert(t)
+	caFile := t.TempDir() + "/ca.pem"
+	require.NoError(t, os.WriteFile(caFile, certPEM, 0o600))
+
+	t.Run("ignoreInsecure with ca", func(t *testing.T) {
+		logs := nsCaptureLogs(t)
+
+		clients, err := s3Config(
+			1,
+			&TLS{IgnoreInsecure: true, CA: string(certPEM)},
+		).PrepareClients(t.Context())
+		require.NoError(t, err, "not an error: existing configurations must keep starting")
+		require.Len(t, clients, 1)
+
+		cfg := clients[0].Transport.(*http.Transport).TLSClientConfig
+		require.True(t, cfg.InsecureSkipVerify)
+		require.NotNil(
+			t,
+			cfg.RootCAs,
+			"the CA is still loaded; it just takes no part in verification",
+		)
+		require.Contains(
+			t,
+			logs.String(),
+			"WARN: tls.ca/caFile is ignored for 127.0.0.1:1: "+
+				"insecureSkipVerify (or ignoreInsecure) skips certificate verification",
+		)
+		require.Contains(t, logs.String(), "WARN: tls.insecureSkipVerify enabled for 127.0.0.1:1")
+	})
+
+	t.Run("insecureSkipVerify with caFile", func(t *testing.T) {
+		logs := nsCaptureLogs(t)
+
+		clients, err := s3Config(
+			1,
+			&TLS{InsecureSkipVerify: true, CAFile: caFile},
+		).PrepareClients(t.Context())
+		require.NoError(t, err)
+		require.Len(t, clients, 1)
+		require.Contains(t, logs.String(), "WARN: tls.ca/caFile is ignored for 127.0.0.1:1")
+	})
+
+	// Negative controls: the warning is about the mixture only.
+	t.Run("ca alone is trusted and does not warn", func(t *testing.T) {
+		logs := nsCaptureLogs(t)
+
+		clients, err := s3Config(1, &TLS{CA: string(certPEM)}).PrepareClients(t.Context())
+		require.NoError(t, err)
+
+		cfg := clients[0].Transport.(*http.Transport).TLSClientConfig
+		require.False(t, cfg.InsecureSkipVerify)
+		require.NotNil(t, cfg.RootCAs)
+		require.NotContains(t, logs.String(), "is ignored")
+		require.NotContains(t, logs.String(), "insecureSkipVerify enabled")
+	})
+
+	t.Run("insecure alone warns about verification only", func(t *testing.T) {
+		logs := nsCaptureLogs(t)
+
+		_, err := s3Config(1, &TLS{IgnoreInsecure: true}).PrepareClients(t.Context())
+		require.NoError(t, err)
+		require.Contains(t, logs.String(), "WARN: tls.insecureSkipVerify enabled")
+		require.NotContains(t, logs.String(), "is ignored")
+	})
+
+	t.Run("validation is unchanged", func(t *testing.T) {
+		require.NoError(t, ValidateTLS(&TLS{IgnoreInsecure: true, CA: string(certPEM)}))
+		require.NoError(t, ValidateTLS(&TLS{InsecureSkipVerify: true, CAFile: caFile}))
+		require.False(t, (&TLS{}).ignoresCA())
+		require.False(t, (*TLS)(nil).ignoresCA())
+	})
+}
+
 func TestValidateAuth(t *testing.T) {
 	tests := []struct {
 		name string

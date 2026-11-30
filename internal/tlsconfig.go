@@ -47,6 +47,16 @@ func (t *TLS) insecure() bool {
 	return t != nil && (t.IgnoreInsecure || t.InsecureSkipVerify)
 }
 
+// ignoresCA reports a block that names a trust anchor (ca or caFile) while
+// insecureSkipVerify/ignoreInsecure is set: InsecureSkipVerify skips the
+// verification that would consult RootCAs, so the CA is silently demoted to
+// a no-op. Unlike the pin + CA mixture this is not refused at startup; it is
+// only reported, because it is insecure rather than invalid and existing
+// configurations rely on it starting.
+func (t *TLS) ignoresCA() bool {
+	return t != nil && t.insecure() && (t.CA != "" || t.CAFile != "")
+}
+
 // ValidateTLS checks a TLS block without ever quoting a secret value.
 func ValidateTLS(t *TLS) error {
 	if t == nil {
