@@ -2,7 +2,7 @@
 # One security E2E scenario against a real Traefik v3.8.0 binary (Yaegi v2).
 #
 # Usage: TRAEFIK_BIN=/path/to/traefik bash e2e/run.sh <scenario>
-# Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale secure
+# Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale secure middleware
 #
 # Everything generated at runtime lives in a temporary directory: no logs,
 # PIDs, keys or plugin copies are written into the repository.
@@ -279,6 +279,40 @@ case "$SCENARIO" in
       "$WORK/api.json" > /dev/null || fail "TLS variant has no certResolver"
     jq -e '[.routers | keys[] | select(contains("plain-") and endswith("-secure@plugin-traefik-provider"))] | length == 0' \
       "$WORK/api.json" > /dev/null || fail "plain router got a TLS variant"
+    ;;
+  middleware)
+    render_static baseline
+    start_plain_mock middleware
+    start_traefik
+    wait_api
+    wait_router 'bao-127_0_0_1__18080'
+    wait_router 'bao-auth-127_0_0_1__18080'
+
+    # Same endpoint suffix as the other assertions: host 127.0.0.1, API 18080.
+    suffix='127_0_0_1__18080'
+    router="bao-$suffix@plugin-traefik-provider"
+    allowlist="bao-lan-allowlist-$suffix@plugin-traefik-provider"
+    auth_router="bao-auth-$suffix@plugin-traefik-provider"
+
+    jq -e --arg r "$router" --arg m "$allowlist" \
+      '.routers[$r].middlewares == [$m]' \
+      "$WORK/api.json" > /dev/null || fail "published bao router has no endpoint-suffixed middleware reference"
+    jq -e --arg m "$allowlist" \
+      '.middlewares[$m].ipAllowList.sourceRange == ["192.168.75.0/24", "192.168.80.0/24"]' \
+      "$WORK/api.json" > /dev/null || fail "published ipAllowList is missing or lost sourceRange"
+    jq -e --arg r "$auth_router" \
+      '((.routers[$r].middlewares // []) | length) == 0' \
+      "$WORK/api.json" > /dev/null || fail "disallowed forwardAuth middleware leaked into bao-auth router"
+    jq -e \
+      '[.middlewares | keys[] | select(startswith("bao-sso"))] | length == 0' \
+      "$WORK/api.json" > /dev/null || fail "disallowed forwardAuth definition was published"
+
+    jq -r --arg r "$router" --arg m "$allowlist" \
+      '"published \($r) middlewares: \(.routers[$r].middlewares | tojson)"' \
+      "$WORK/api.json"
+    jq -r --arg m "$allowlist" \
+      '"published \($m): \(.middlewares[$m].ipAllowList | tojson)"' \
+      "$WORK/api.json"
     ;;
   *)
     fail "unknown scenario '$SCENARIO'"

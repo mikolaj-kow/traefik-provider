@@ -1,0 +1,51 @@
+{
+  "routers": {
+    "bao@file": {
+      "entryPoints": ["web"],
+      "middlewares": ["bao-lan-allowlist@file"],
+      "service": "bao@file",
+      "rule": "Host(`bao.example.com`)",
+      "priority": 10,
+      "status": "enabled",
+      "using": ["web"]
+    },
+    "bao-auth@file": {
+      "entryPoints": ["web"],
+      "middlewares": ["bao-sso@file"],
+      "service": "bao-auth@file",
+      "rule": "Host(`bao-auth.example.com`)",
+      "priority": 10,
+      "status": "enabled",
+      "using": ["web"]
+    }
+  },
+  "middlewares": {
+    "bao-lan-allowlist@file": {
+      "ipAllowList": {
+        "sourceRange": ["192.168.75.0/24", "192.168.80.0/24"]
+      },
+      "status": "enabled",
+      "usedBy": ["bao@file"]
+    },
+    "bao-sso@file": {
+      "forwardAuth": {
+        "address": "http://127.0.0.1:1/auth",
+        "trustForwardHeader": true
+      },
+      "status": "enabled",
+      "usedBy": ["bao-auth@file"]
+    }
+  },
+  "services": {
+    "bao@file": {
+      "loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]},
+      "status": "enabled",
+      "usedBy": ["bao@file"]
+    },
+    "bao-auth@file": {
+      "loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]},
+      "status": "enabled",
+      "usedBy": ["bao-auth@file"]
+    }
+  }
+}

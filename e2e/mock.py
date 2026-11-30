@@ -11,6 +11,7 @@ import socketserver
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = open(os.path.join(ROOT, "rawdata.json"), "rb").read()
+MIDDLEWARE_FIXTURE = open(os.path.join(ROOT, "rawdata-middleware.json"), "rb").read()
 MODE_FILE = os.environ.get("TP_MOCK_MODE_FILE")
 MODE = os.environ.get("TP_MOCK_MODE", "default")
 PORT = int(os.environ.get("TP_MOCK_PORT", "18080"))
@@ -69,6 +70,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, S2_HOST)
         if current == "s4-secure":
             return self.answer(200, S4_SECURE)
+        if current == "middleware":
+            return self.answer(200, MIDDLEWARE_FIXTURE)
         if current == "down":
             return self.answer(500, b'{"error":"mock disabled"}')
         return self.answer(200, FIXTURE)
