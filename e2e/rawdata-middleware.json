@@ -17,6 +17,14 @@
       "priority": 10,
       "status": "enabled",
       "using": ["web"]
+    },
+    "api-rawdata@file": {
+      "entryPoints": ["traefik"],
+      "service": "api@internal",
+      "rule": "PathPrefix(`/api`)",
+      "priority": 10,
+      "status": "enabled",
+      "using": ["traefik"]
     }
   },
   "middlewares": {

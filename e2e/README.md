@@ -38,7 +38,7 @@ Scenarios (one process pair each, ports 8080/5180/5181/18080/18082):
 | `panic` | `TP_S4_PANIC_PROBE=1` → panic logged, next tick publishes routers |
 | `stale` | Leaf goes down → stale status line, TTL expiry, routers withdrawn |
 | `secure` | `secureEntryPoints` → `-secure` router with the configured certResolver |
-| `middleware` | Leaf `ipAllowList@file` is copied under the endpoint-suffixed name, router reference rewritten and `sourceRange` preserved; `forwardAuth` stays out |
+| `middleware` | Leaf `ipAllowList@file` is copied under the endpoint-suffixed name, router reference rewritten and `sourceRange` preserved; `forwardAuth` stays out; the leaf-local `api-rawdata` router (`api@internal`) is skipped silently — never published, never warned |
 
 Every scenario audits its own logs for Yaegi guardrail errors, leaked secrets
 (token sentinel / PEM markers) and provider stop errors. `audit.sh` repeats the

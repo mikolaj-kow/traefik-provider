@@ -306,6 +306,12 @@ case "$SCENARIO" in
     jq -e \
       '[.middlewares | keys[] | select(startswith("bao-sso"))] | length == 0' \
       "$WORK/api.json" > /dev/null || fail "disallowed forwardAuth definition was published"
+    jq -e \
+      '[.routers | keys[] | select(contains("api-rawdata"))] | length == 0' \
+      "$WORK/api.json" > /dev/null || fail "leaf-local api@internal router was published"
+    if grep -q 'WARN: router "api-rawdata@file"' "$WORK/traefik.log"; then
+      fail "leaf-local api@internal router produced a WARN (expected silent skip)"
+    fi
 
     jq -r --arg r "$router" --arg m "$allowlist" \
       '"published \($r) middlewares: \(.routers[$r].middlewares | tojson)"' \
