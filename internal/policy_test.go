@@ -384,6 +384,46 @@ func TestPolicy_routerWithoutEntryPoints(t *testing.T) {
 	})
 }
 
+// N7: Traefik gives a router without an explicit priority the length of its
+// rule. Keep the effective-priority semantics pinned independently of the
+// maxPriority policy checks below. A zero-length rule has zero effective
+// priority here, but checkRule rejects it separately when policy is enabled.
+func TestEffectivePriority(t *testing.T) {
+	tests := []struct {
+		name   string
+		router *dynamic.Router
+		want   int
+	}{
+		{name: "empty rule has zero priority", router: &dynamic.Router{}, want: 0},
+		{
+			name:   "rule length is default",
+			router: &dynamic.Router{Rule: "Host(`a.example.com`)"},
+			want:   len("Host(`a.example.com`)"),
+		},
+		{
+			name:   "explicit priority overrides rule length",
+			router: &dynamic.Router{Rule: strings.Repeat("x", 100), Priority: 7},
+			want:   7,
+		},
+		{
+			name:   "explicit zero uses rule length",
+			router: &dynamic.Router{Rule: "abc", Priority: 0},
+			want:   len("abc"),
+		},
+		{
+			name:   "negative explicit priority is preserved",
+			router: &dynamic.Router{Rule: "abc", Priority: -5},
+			want:   -5,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, effectivePriority(tt.router))
+		})
+	}
+}
+
 // A4: Traefik gives a router without an explicit priority the length of its
 // rule, so maxPriority has to be compared against that value.
 func TestPolicy_maxPriorityUsesEffectivePriority(t *testing.T) {
