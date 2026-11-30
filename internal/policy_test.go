@@ -1,11 +1,13 @@
 package internal
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -253,8 +255,25 @@ func TestPolicy_rejectRouter(t *testing.T) {
 			ep:     []string{"transit"},
 			reason: "entryPoints",
 		},
-		{name: "host not allowed", rule: "Host(`sso.smartloft.eu`)", reason: "is not allowed"},
-		{name: "rule not understood", rule: "PathPrefix(`/x`)", reason: "no positive Host"},
+		{
+			// A2: no entryPoints means every entry point, which can never
+			// satisfy an allow list.
+			name:   "no entry points with an allow list",
+			rule:   "Host(`app.example.com`)",
+			reason: noEntryPointsReason,
+		},
+		{
+			name:   "host not allowed",
+			rule:   "Host(`sso.smartloft.eu`)",
+			ep:     []string{"web"},
+			reason: "is not allowed",
+		},
+		{
+			name:   "rule not understood",
+			rule:   "PathPrefix(`/x`)",
+			ep:     []string{"web"},
+			reason: "no positive Host",
+		},
 	}
 
 	for _, tt := range tests {
@@ -269,6 +288,182 @@ func TestPolicy_rejectRouter(t *testing.T) {
 			require.Contains(t, reason, tt.reason)
 		})
 	}
+}
+
+// A2: a router without entryPoints is served by every entry point of the
+// instance hosting it, so an entry point allow list must reject it.
+func TestPolicy_routerWithoutEntryPoints(t *testing.T) {
+	item := &dynamic.Router{Rule: "Host(`app.example.com`)"}
+
+	t.Run("rejected under an allow list", func(t *testing.T) {
+		for _, mode := range []string{policyWarn, policyEnforce} {
+			pol := policyHosts(mode, "*.example.com")
+			pol.AllowedEntryPoints = []string{"web"}
+
+			require.Equal(t, noEntryPointsReason, pol.rejectRouter(item), mode)
+			require.Equal(
+				t,
+				noEntryPointsReason,
+				pol.rejectRouter(&dynamic.Router{Rule: item.Rule, EntryPoints: []string{}}),
+				"an empty list behaves like no list: %s",
+				mode,
+			)
+		}
+	})
+
+	t.Run("negative controls keep the old answer", func(t *testing.T) {
+		// No allow list: entry points stay unrestricted.
+		require.Empty(t, policyHosts(policyEnforce, "*.example.com").rejectRouter(item))
+		// An empty allow list is no restriction at all.
+		open := policyHosts(policyEnforce, "*.example.com")
+		open.AllowedEntryPoints = []string{}
+		require.Empty(t, open.rejectRouter(item))
+		// Policy off: nothing is filtered, allow list or not.
+		off := policyHosts(policyOff, "*.example.com")
+		off.AllowedEntryPoints = []string{"web"}
+		require.Empty(t, off.rejectRouter(item))
+		// A nil policy keeps the previous behaviour.
+		var missing *Policy
+		require.Empty(t, missing.rejectRouter(item))
+	})
+
+	t.Run("warn mode keeps the router and says why", func(t *testing.T) {
+		logs := nsCaptureLogs(t)
+
+		cli := nsClient("127.0.0.1", 8080)
+		cli.policy = policyHosts(policyWarn, "*.example.com")
+		cli.policy.AllowedEntryPoints = []string{"web"}
+
+		res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+			Routers: map[string]*dynamic.Router{
+				"open@file": {Service: "open@file", Rule: item.Rule},
+			},
+			Services: map[string]*dynamic.Service{
+				"open@file": {LoadBalancer: &dynamic.ServersLoadBalancer{}},
+			},
+		}}
+
+		out := cli.prepareResponse(res)
+		require.NotNil(t, out.HTTP.Routers["open-127_0_0_1__8080"])
+		require.Contains(
+			t,
+			logs.String(),
+			`router "open@file" violates policy (warn mode, kept): `+noEntryPointsReason,
+		)
+	})
+
+	t.Run("enforce drops it and keeps a router with entry points", func(t *testing.T) {
+		logs := nsCaptureLogs(t)
+
+		cli := nsClient("127.0.0.1", 8080)
+		cli.policy = policyHosts(policyEnforce, "*.example.com")
+		cli.policy.AllowedEntryPoints = []string{"web"}
+
+		res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+			Routers: map[string]*dynamic.Router{
+				"open@file": {Service: "open@file", Rule: item.Rule},
+				"web@file":  {Service: "web@file", Rule: item.Rule, EntryPoints: []string{"web"}},
+			},
+			Services: map[string]*dynamic.Service{
+				"open@file": {LoadBalancer: &dynamic.ServersLoadBalancer{}},
+				"web@file":  {LoadBalancer: &dynamic.ServersLoadBalancer{}},
+			},
+		}}
+
+		stats := PollStats{}
+		out := cli.prepareResponseWithStats(res, &stats)
+		require.Nil(t, out.HTTP.Routers["open-127_0_0_1__8080"])
+		require.NotNil(t, out.HTTP.Routers["web-127_0_0_1__8080"], "control router survives")
+		require.Equal(t, 1, stats.Skipped["policy"])
+		require.Equal(t, 1, stats.Published)
+		require.Contains(
+			t,
+			logs.String(),
+			`router "open@file" rejected by policy: `+noEntryPointsReason,
+		)
+	})
+}
+
+// A4: Traefik gives a router without an explicit priority the length of its
+// rule, so maxPriority has to be compared against that value.
+func TestPolicy_maxPriorityUsesEffectivePriority(t *testing.T) {
+	pol := policyHosts(policyEnforce, "*.example.com")
+	pol.AllowedEntryPoints = []string{"web"}
+	pol.MaxPriority = 60
+
+	// 71 bytes: above maxPriority once the rule length is the priority.
+	long := "Host(`" + strings.Repeat("sub.", 13) + "example.com`)"
+	require.Greater(t, len(long), pol.MaxPriority)
+
+	byLength := &dynamic.Router{Rule: long, EntryPoints: []string{"web"}}
+	reason := pol.rejectRouter(byLength)
+	require.Contains(t, reason, fmt.Sprintf("priority %d", len(long)))
+	require.Contains(t, reason, "exceeds maxPriority 60")
+	require.Contains(t, reason, "rule length")
+
+	t.Run("negative controls", func(t *testing.T) {
+		// The same rule with an explicit priority within the limit passes.
+		require.Empty(t, pol.rejectRouter(&dynamic.Router{
+			Rule: long, Priority: 10, EntryPoints: []string{"web"},
+		}))
+		// A short rule under the limit passes on its length alone.
+		short := &dynamic.Router{Rule: "Host(`a.example.com`)", EntryPoints: []string{"web"}}
+		require.Less(t, len(short.Rule), pol.MaxPriority)
+		require.Empty(t, pol.rejectRouter(short))
+		// An explicit priority above the limit is reported as before, with
+		// no mention of the rule length.
+		reason = pol.rejectRouter(&dynamic.Router{
+			Rule: short.Rule, Priority: 61, EntryPoints: []string{"web"},
+		})
+		require.Equal(t, "priority 61 exceeds maxPriority 60", reason)
+		// maxPriority 0 disables the check, whatever the rule length.
+		off := policyHosts(policyEnforce, "*.example.com")
+		require.Empty(t, off.rejectRouter(byLength))
+		// A rule exactly at the limit is not above it.
+		edge := policyHosts(policyEnforce, "*.example.com")
+		edge.MaxPriority = len(long)
+		require.Empty(t, edge.rejectRouter(byLength))
+	})
+}
+
+// A5: entry point names come from the leaf and the reason is logged through
+// %s, so they must be quoted or a newline forges a log line.
+func TestPolicy_entryPointNamesAreQuoted(t *testing.T) {
+	pol := policyHosts(policyEnforce, "*.example.com")
+	pol.AllowedEntryPoints = []string{"web"}
+	const forged = "transit\")\nWARN: forged by the leaf"
+
+	reason := pol.rejectRouter(&dynamic.Router{
+		Rule:        "Host(`app.example.com`)",
+		EntryPoints: []string{forged},
+	})
+	require.Equal(
+		t,
+		fmt.Sprintf("entryPoints [%q] are not allowed", forged),
+		reason,
+	)
+	require.NotContains(t, reason, "\nWARN", "the newline must be escaped, not printed")
+
+	logs := nsCaptureLogs(t)
+	cli := nsClient("127.0.0.1", 8080)
+	cli.policy = pol
+
+	warnSeen := map[string]struct{}{}
+	require.True(t, cli.rejectByPolicy("app@file", &dynamic.Router{
+		Rule:        "Host(`app.example.com`)",
+		EntryPoints: []string{forged},
+	}, warnSeen))
+	require.Contains(t, logs.String(), `entryPoints ["transit\")\nWARN: forged by the leaf"]`)
+	require.NotContains(t, logs.String(), "\nWARN: forged", "log injection through a leaf name")
+
+	// Negative control: an ordinary name reads as before, only quoted.
+	require.Equal(
+		t,
+		`entryPoints ["transit"] are not allowed`,
+		pol.rejectRouter(&dynamic.Router{
+			Rule: "Host(`app.example.com`)", EntryPoints: []string{"transit"},
+		}),
+	)
 }
 
 func TestPolicy_maxRoutersDefault(t *testing.T) {
@@ -327,6 +522,145 @@ func TestPolicy_snapshotRejection(t *testing.T) {
 	require.Len(t, out, 1)
 	require.Nil(t, <-out)
 	require.Contains(t, logs.String(), "exceed maxRouters 5")
+}
+
+// manyRoutersSnapshot builds a leaf snapshot with n publishable routers.
+func manyRoutersSnapshot(n int) *dynamic.Configuration {
+	res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+		Routers:  make(map[string]*dynamic.Router, n),
+		Services: make(map[string]*dynamic.Service, n),
+	}}
+	for i := range n {
+		key := fmt.Sprintf("r%03d@file", i)
+		res.HTTP.Routers[key] = &dynamic.Router{
+			EntryPoints: []string{"web"},
+			Service:     key,
+			Rule:        fmt.Sprintf("Host(`r%03d.example.com`)", i),
+		}
+		res.HTTP.Services[key] = &dynamic.Service{LoadBalancer: &dynamic.ServersLoadBalancer{
+			Servers: []dynamic.Server{{URL: "http://127.0.0.1:1/"}},
+		}}
+	}
+
+	return res
+}
+
+// A3: maxRouters bounds what one leaf can push into the hub, so it holds in
+// every policy mode, including off and a missing policy block. Before the fix
+// the limit was skipped whenever the mode was off, which is the default.
+func TestPolicy_snapshotLimitHoldsInEveryMode(t *testing.T) {
+	atLimit := manyRoutersSnapshot(DefaultMaxRouters)
+	overLimit := manyRoutersSnapshot(DefaultMaxRouters + 1)
+
+	modes := []struct {
+		name   string
+		policy *Policy
+	}{
+		{name: "no policy block", policy: nil},
+		{name: "mode off", policy: &Policy{Mode: policyOff}},
+		{name: "mode warn", policy: &Policy{Mode: policyWarn}},
+		{name: "mode enforce", policy: &Policy{Mode: policyEnforce}},
+	}
+	for _, tt := range modes {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := nsCaptureLogs(t)
+
+			require.NoError(
+				t,
+				tt.policy.snapshotRejected("leaf", atLimit),
+				"%d routers pass",
+				DefaultMaxRouters,
+			)
+			require.Zero(t, logs.String())
+
+			err := tt.policy.snapshotRejected("leaf", overLimit)
+			require.ErrorIs(t, err, ErrPolicyRejected)
+			require.Contains(
+				t,
+				logs.String(),
+				fmt.Sprintf("endpoint leaf snapshot rejected: %d routers exceed maxRouters %d",
+					DefaultMaxRouters+1, DefaultMaxRouters),
+			)
+		})
+	}
+
+	t.Run("configured limit applies with the mode off", func(t *testing.T) {
+		off := &Policy{Mode: policyOff, MaxRouters: 5}
+
+		require.NoError(t, off.snapshotRejected("leaf", manyRoutersSnapshot(5)))
+		require.ErrorIs(t, off.snapshotRejected("leaf", manyRoutersSnapshot(6)), ErrPolicyRejected)
+	})
+}
+
+// A3 at the fetch level, the exact reported case: with no policy block (mode
+// off) a snapshot of 501 routers is rejected, the endpoint counts as failed
+// and nothing is published; 500 routers go through.
+func TestFetchRaw_maxRoutersWithPolicyOff(t *testing.T) {
+	var body atomic.Pointer[[]byte]
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(*body.Load())
+	}))
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	addr := srv.Listener.Addr().(*net.TCPAddr)
+
+	logs := nsCaptureLogs(t)
+
+	cfg := &Config{
+		ConnTimeout:  defaultTestConnTimeout,
+		PollInterval: defaultTestPollInterval,
+		Endpoints: []Endpoint{
+			{Host: addr.IP.String(), API: addr.Port, WEB: addr.Port},
+		},
+	}
+	clients, err := cfg.PrepareClients(t.Context())
+	require.NoError(t, err)
+	require.Nil(t, clients[0].policy, "no policy block: mode off, the default")
+
+	serve := func(n int) []byte {
+		data, marshalErr := json.Marshal(manyRoutersSnapshot(n).HTTP)
+		require.NoError(t, marshalErr)
+		body.Store(&data)
+
+		return data
+	}
+
+	over := serve(DefaultMaxRouters + 1)
+	out := make(chan *dynamic.Configuration, 1)
+	err = clients[0].FetchRaw(t.Context(), out)
+	require.ErrorIs(t, err, ErrPolicyRejected)
+	require.Len(t, out, 1)
+	require.Nil(t, <-out, "a rejected snapshot publishes nothing")
+
+	stats := clients[0].Stats()
+	require.True(t, stats.Failed, "the endpoint counts as failed")
+	require.False(t, stats.Fresh)
+	require.False(t, stats.Stale)
+	require.Zero(t, stats.Published)
+	require.Contains(
+		t,
+		logs.String(),
+		fmt.Sprintf("snapshot rejected: %d routers exceed maxRouters %d",
+			DefaultMaxRouters+1, DefaultMaxRouters),
+	)
+	// The rejection is about the router count, not the body size.
+	require.NotContains(t, logs.String(), "response body too large")
+	require.Less(t, len(over), DefaultMaxResponseBytes)
+
+	serve(DefaultMaxRouters)
+	out = make(chan *dynamic.Configuration, 1)
+	require.NoError(t, clients[0].FetchRaw(t.Context(), out))
+	published := <-out
+	require.NotNil(t, published)
+	require.Len(t, published.HTTP.Routers, DefaultMaxRouters)
+
+	stats = clients[0].Stats()
+	require.True(t, stats.Fresh)
+	require.False(t, stats.Failed)
+	require.Equal(t, DefaultMaxRouters, stats.Published)
 }
 
 func TestPrepareClients_perEndpointPolicy(t *testing.T) {

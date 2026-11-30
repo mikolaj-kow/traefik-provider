@@ -100,11 +100,20 @@ func ValidatePolicy(p *Policy) error {
 	return nil
 }
 
+const noEntryPointsReason = "router without entryPoints; allowedEntryPoints set"
+
 // hostAllowedPoints checks the entryPoints of a router against the allow list.
-// An empty list leaves entryPoints unrestricted.
+// An empty list leaves entryPoints unrestricted. A router without entryPoints
+// is served by every entry point of the instance that hosts it, so it can
+// never satisfy an allow list: it is rejected instead of slipping through an
+// empty loop.
 func (p *Policy) entryPointsAllowed(item *dynamic.Router) bool {
 	if p == nil || len(p.AllowedEntryPoints) == 0 {
 		return true
+	}
+
+	if len(item.EntryPoints) == 0 {
+		return false
 	}
 
 	for _, ep := range item.EntryPoints {
@@ -124,20 +133,60 @@ func (p *Policy) entryPointsAllowed(item *dynamic.Router) bool {
 	return true
 }
 
+// effectivePriority is the priority Traefik gives a router: the explicit
+// value when it is set, otherwise the length of the rule (the longer rule
+// wins). maxPriority has to be compared against this value, not against the
+// raw field, or every router that relies on the default would go unchecked.
+func effectivePriority(item *dynamic.Router) int {
+	if item.Priority != 0 {
+		return item.Priority
+	}
+
+	return len(item.Rule)
+}
+
+// priorityReason reports a router whose effective priority is above
+// maxPriority, or an empty string. A maxPriority of 0 disables the check.
+func (p *Policy) priorityReason(item *dynamic.Router) string {
+	if p.MaxPriority <= 0 {
+		return ""
+	}
+
+	priority := effectivePriority(item)
+	if priority <= p.MaxPriority {
+		return ""
+	}
+	if item.Priority == 0 {
+		return fmt.Sprintf(
+			"priority %d (rule length, no explicit priority) exceeds maxPriority %d",
+			priority,
+			p.MaxPriority,
+		)
+	}
+
+	return fmt.Sprintf("priority %d exceeds maxPriority %d", priority, p.MaxPriority)
+}
+
 // rejectRouter returns a reason when the router must not be published, or an
 // empty string when it passes. It is only meaningful when the policy is
-// enabled; a nil policy keeps the previous behaviour.
+// enabled; a nil policy keeps the previous behaviour. Every leaf-controlled
+// value quoted in a reason is formatted with %q: the reason reaches the log
+// through %s, and a raw newline in an entry point name would forge a line.
 func (p *Policy) rejectRouter(item *dynamic.Router) string {
 	if p == nil || p.mode() == policyOff {
 		return ""
 	}
 
-	if p.MaxPriority > 0 && item.Priority > p.MaxPriority {
-		return fmt.Sprintf("priority %d exceeds maxPriority %d", item.Priority, p.MaxPriority)
+	if reason := p.priorityReason(item); reason != "" {
+		return reason
 	}
 
 	if !p.entryPointsAllowed(item) {
-		return fmt.Sprintf("entryPoints %v are not allowed", item.EntryPoints)
+		if len(item.EntryPoints) == 0 {
+			return noEntryPointsReason
+		}
+
+		return fmt.Sprintf("entryPoints %q are not allowed", item.EntryPoints)
 	}
 
 	if err := checkRule(item.Rule, p); err != nil {
@@ -147,15 +196,15 @@ func (p *Policy) rejectRouter(item *dynamic.Router) string {
 	return ""
 }
 
-// snapshotRejected counts the source routers of one leaf snapshot. The whole
-// snapshot is rejected instead of publishing a truncated configuration, and
-// FetchRaw treats the endpoint as failed so the fail-safe keeps the last good
-// configuration.
+// snapshotRejected counts the source routers of one leaf snapshot against
+// maxRouters. The whole snapshot is rejected instead of publishing a
+// truncated configuration, and FetchRaw treats the endpoint as failed so the
+// fail-safe keeps the last good configuration.
+//
+// The limit holds in EVERY policy mode, including off and a missing policy
+// block: it bounds what one leaf can push into the hub's memory and routing
+// table, which does not depend on whether the operator filters by host.
 func (p *Policy) snapshotRejected(key string, res *dynamic.Configuration) error {
-	if p == nil || p.mode() == policyOff {
-		return nil
-	}
-
 	routers := 0
 	if res != nil && res.HTTP != nil {
 		routers = len(res.HTTP.Routers)
