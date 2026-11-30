@@ -686,6 +686,20 @@ func (c *Client) copyRouter(
 		return
 	}
 
+	// A router whose declared service is leaf-local (@internal: the poll
+	// path api@internal, plus noop@internal and ping@internal) has no
+	// loadBalancer to copy and can never be republished here. The skip is
+	// correct and steady-state on every leaf, so it stays silent: only the
+	// DEBUG status line counts it. Warning about it would repeat on every
+	// leaf on every poll.
+	if strings.HasSuffix(item.Service, "@internal") {
+		if stats != nil {
+			stats.skip("internal service")
+		}
+
+		return
+	}
+
 	service := res.HTTP.Services[key]
 	// genconf services may be weighted/mirroring/failover with no loadBalancer
 	// at all. Dereferencing it unconditionally panicked the whole Traefik

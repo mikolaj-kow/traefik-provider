@@ -9,10 +9,9 @@ import (
 )
 
 // wdFixture builds a leaf snapshot: one publishable router plus, optionally,
-// an API-style router whose service key does not exist -- exactly the shape
-// found on the real leaves (serviceType "missing"), where every poll would
-// otherwise repeat the same WARN line.
-func wdFixture(withAPILikeRouter bool) *dynamic.Configuration {
+// an API-style router whose declared service does not exist -- the shape that
+// warns once per appearance (serviceType "missing").
+func wdFixture(withMissingServiceRouter bool) *dynamic.Configuration {
 	res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
 		Routers: map[string]*dynamic.Router{
 			"app@file": {Service: "app@file", Rule: "Host(`app.example.com`)"},
@@ -22,7 +21,7 @@ func wdFixture(withAPILikeRouter bool) *dynamic.Configuration {
 		},
 		Middlewares: make(map[string]*dynamic.Middleware),
 	}}
-	if withAPILikeRouter {
+	if withMissingServiceRouter {
 		res.HTTP.Routers["api-rawdata@file"] = &dynamic.Router{
 			Service: "api-rawdata@file",
 			Rule:    "PathPrefix(`/api`)",
@@ -137,5 +136,45 @@ func TestWarnDedupe_collisionLogsOncePerAppearance(t *testing.T) {
 		capture.String(),
 		`"app@docker" and "app@file"`,
 		"wygrywa najmniejszy klucz zrodlowy",
+	)
+}
+
+// TestWarnDedupe_internalServiceRouterStaysSilent covers the S6a router shape
+// found on every fabric leaf: PathPrefix(/api) -> api@internal. It can never
+// be republished (no loadBalancer), the skip is steady-state, so it must stay
+// silent instead of warning on every poll.
+func TestWarnDedupe_internalServiceRouterStaysSilent(t *testing.T) {
+	capture := nsCaptureLogs(t)
+	cli := nsClient("127.0.0.1", 8080)
+
+	res := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+		Routers: map[string]*dynamic.Router{
+			"app@file":         {Service: "app@file", Rule: "Host(`app.example.com`)"},
+			"api-rawdata@file": {Service: "api@internal", Rule: "PathPrefix(`/api`)"},
+		},
+		Services: map[string]*dynamic.Service{
+			"app@file": {LoadBalancer: &dynamic.ServersLoadBalancer{}},
+		},
+		Middlewares: make(map[string]*dynamic.Middleware),
+	}}
+
+	stats := PollStats{}
+	for range 5 {
+		out := cli.prepareResponseWithStats(res, &stats)
+		require.Nil(
+			t,
+			out.HTTP.Routers["api-rawdata-127_0_0_1__8080"],
+			"router api@internal nie moze byc publikowany",
+		)
+		require.NotNil(t, out.HTTP.Routers["app-127_0_0_1__8080"], "publishable router zostaje")
+	}
+
+	require.Equal(t, 5, stats.Skipped["internal service"], "cichy skip liczy sie w linii statusu")
+	require.Equal(t, 1, stats.Published)
+	require.NotContains(
+		t,
+		capture.String(),
+		"api-rawdata",
+		"zadnego WARN dla routerow api@internal",
 	)
 }
