@@ -188,17 +188,21 @@ func PrepareName(name, endpoint string) string {
 	return fmt.Sprintf("%s-%s", name, strings.NewReplacer(".", "_", ":", "__").Replace(endpoint))
 }
 
-// middlewareType reports the policy name of a middleware definition. genconf
-// v0.5.2 models each type as a distinct field of dynamic.Middleware.
-func middlewareType(mw *dynamic.Middleware) string {
+// middlewareField names one type field of dynamic.Middleware and reports
+// whether a definition sets it.
+type middlewareField struct {
+	name    string
+	present bool
+}
+
+// middlewareFields lists every type field of genconf's dynamic.Middleware.
+// genconf v0.5.2 models each type as a distinct field.
+func middlewareFields(mw *dynamic.Middleware) []middlewareField {
 	if mw == nil {
-		return ""
+		return nil
 	}
 
-	checks := []struct {
-		name    string
-		present bool
-	}{
+	return []middlewareField{
 		{"ipAllowList", mw.IPAllowList != nil},
 		{"ipWhiteList", mw.IPWhiteList != nil},
 		{"headers", mw.Headers != nil},
@@ -224,14 +228,67 @@ func middlewareType(mw *dynamic.Middleware) string {
 		{"plugin", mw.Plugin != nil},
 		{"contentType", mw.ContentType != nil},
 	}
+}
 
-	for _, check := range checks {
-		if check.present {
-			return check.name
+// middlewareType reports the policy name of a middleware definition: the
+// first type field it sets.
+func middlewareType(mw *dynamic.Middleware) string {
+	for _, field := range middlewareFields(mw) {
+		if field.present {
+			return field.name
 		}
 	}
 
 	return ""
+}
+
+// middlewareFieldCount reports how many type fields the definition sets.
+func middlewareFieldCount(mw *dynamic.Middleware) int {
+	count := 0
+	for _, field := range middlewareFields(mw) {
+		if field.present {
+			count++
+		}
+	}
+
+	return count
+}
+
+// middlewareTypesSet names every type field the definition sets, in the order
+// of middlewareFields.
+func middlewareTypesSet(mw *dynamic.Middleware) []string {
+	var names []string
+	for _, field := range middlewareFields(mw) {
+		if field.present {
+			names = append(names, field.name)
+		}
+	}
+
+	return names
+}
+
+// middlewareCopyable reports whether copyMiddleware may copy a definition as
+// it is: the definition must exist, set exactly one type field, and that type
+// must be allowed. A definition is copied whole, so one checked type must be
+// the only one it carries.
+func middlewareCopyable(def *dynamic.Middleware, allowed map[string]struct{}) bool {
+	if def == nil || middlewareFieldCount(def) != 1 {
+		return false
+	}
+
+	return policyAllows(allowed, middlewareType(def))
+}
+
+// publishableRef reports whether a middleware reference may name a published
+// definition: @internal references stay on the leaf, and http2https is the
+// name this plugin reserves for its own redirect middleware.
+func publishableRef(ref string) bool {
+	if ref == "" || strings.HasSuffix(ref, "@internal") {
+		return false
+	}
+	bare := strings.Split(ref, "@")[0]
+
+	return bare != "" && bare != "http2https"
 }
 
 func policyAllows(allowed map[string]struct{}, typ string) bool {
@@ -249,46 +306,100 @@ func policyAllows(allowed map[string]struct{}, typ string) bool {
 	return false
 }
 
-// copyMiddleware copies one source middleware under an endpoint-scoped name.
-// Chain members are resolved recursively with the same policy, so allowing a
-// chain never leaves references to middleware definitions that were not copied.
-func copyMiddleware(
+// middlewareRejected applies the checks that rule one reference out, logs the
+// reason once per router and reference, and reports whether the reference
+// must be skipped. The cases run in this order: a missing definition cannot
+// carry types, a definition with several types is never judged by the one
+// type the allow list would accept, and a name is only contested between
+// definitions that could be published at all.
+func middlewareRejected(
 	res *dynamic.Configuration,
-	out *dynamic.Configuration,
-	ref, endpoint, router string,
+	ref, bare, endpoint, router string,
 	allowed map[string]struct{},
+	winners map[string]string,
 	warns *warnDedupe,
 	warnSeen map[string]struct{},
-	visiting map[string]bool,
-) (string, bool) {
-	if ref == "" || strings.HasSuffix(ref, "@internal") {
-		return "", false
-	}
-
-	bare := strings.Split(ref, "@")[0]
-	if bare == "" || bare == "http2https" {
-		return "", false
-	}
-
+) bool {
 	def := res.HTTP.Middlewares[ref]
-	if def == nil {
-		return "", false
-	}
 
-	typ := middlewareType(def)
-	if !policyAllows(allowed, typ) {
+	switch {
+	case def == nil:
+		warns.once(
+			warnSeen,
+			"mw-missing:"+router+":"+ref,
+			"middleware %q skipped for router %q: not defined on the leaf",
+			ref,
+			router,
+		)
+	case middlewareFieldCount(def) > 1:
+		warns.once(
+			warnSeen,
+			"mw-multi:"+router+":"+ref,
+			"middleware %q skipped for router %q: %d middleware types set (%s), exactly one is required",
+			ref,
+			router,
+			middlewareFieldCount(def),
+			strings.Join(middlewareTypesSet(def), ", "),
+		)
+	case !policyAllows(allowed, middlewareType(def)):
 		warns.once(
 			warnSeen,
 			"mw-skip:"+router+":"+ref,
 			"middleware %q type %q skipped for router %q: not in passthroughMiddlewares",
 			ref,
-			typ,
+			middlewareType(def),
 			router,
 		)
+	case winners[bare] != "" && winners[bare] != ref:
+		warns.once(
+			warnSeen,
+			"mw-collision:"+router+":"+ref,
+			"middleware name collision: source keys %q and %q map to %q; keeping %q "+
+				"(smallest source key), router %q published without %q",
+			winners[bare],
+			ref,
+			PrepareName(bare, endpoint),
+			winners[bare],
+			router,
+			ref,
+		)
+	default:
+		return false
+	}
 
+	return true
+}
+
+// copyMiddleware copies one source middleware under an endpoint-scoped name.
+// Chain members are resolved recursively with the same policy, so allowing a
+// chain never leaves references to middleware definitions that were not copied.
+//
+// The definition is copied as it is, so the type that got it through the
+// allow list must be the only one it carries (A1): {"retry":{},"forwardAuth":
+// {...}} would otherwise pass as "retry" and publish the forwardAuth with it.
+// winners maps a bare name to the source key allowed to publish it on this
+// endpoint (see middlewareWinners); every other source key with that name is
+// skipped instead of being replaced by, or replacing, the winner.
+func copyMiddleware(
+	res *dynamic.Configuration,
+	out *dynamic.Configuration,
+	ref, endpoint, router string,
+	allowed map[string]struct{},
+	winners map[string]string,
+	warns *warnDedupe,
+	warnSeen map[string]struct{},
+	visiting map[string]bool,
+) (string, bool) {
+	if !publishableRef(ref) {
+		return "", false
+	}
+	bare := strings.Split(ref, "@")[0]
+	if middlewareRejected(res, ref, bare, endpoint, router, allowed, winners, warns, warnSeen) {
 		return "", false
 	}
 
+	def := res.HTTP.Middlewares[ref]
+	typ := middlewareType(def)
 	name := PrepareName(bare, endpoint)
 	if out.HTTP.Middlewares[name] != nil {
 		return name, true
@@ -320,6 +431,7 @@ func copyMiddleware(
 				endpoint,
 				router,
 				allowed,
+				winners,
 				warns,
 				warnSeen,
 				visiting,
@@ -397,6 +509,7 @@ func passMiddlewares(
 	refs []string,
 	endpoint, router string,
 	allowed map[string]struct{},
+	winners map[string]string,
 	warns *warnDedupe,
 	warnSeen map[string]struct{},
 ) []string {
@@ -412,6 +525,7 @@ func passMiddlewares(
 			endpoint,
 			router,
 			allowed,
+			winners,
 			warns,
 			warnSeen,
 			visiting,
@@ -494,9 +608,13 @@ func (c *Client) httpCall(ctx context.Context) (*dynamic.Configuration, error) {
 	return &result, nil
 }
 
+// buildService points the published service at the leaf's web port. Every
+// source server maps to that one URL, so the published load balancer carries
+// one server, not N identical copies: Traefik would otherwise build N
+// upstreams for the same backend and weigh the traffic across them.
 func (c *Client) buildService(service *dynamic.Service) *dynamic.Service {
-	servers := make([]dynamic.Server, 0, len(service.LoadBalancer.Servers))
-	for range service.LoadBalancer.Servers {
+	servers := make([]dynamic.Server, 0, 1)
+	if len(service.LoadBalancer.Servers) > 0 {
 		servers = append(servers, dynamic.Server{
 			URL: c.endpoint.buildURI(c.endpoint.WEB, defaultPath),
 		})
@@ -596,6 +714,71 @@ func filterSecureEntryPoints(source, allowed []string) []string {
 	return out
 }
 
+// routerCopy is a router that passed every publication check and is copied
+// under name.
+type routerCopy struct {
+	key  string
+	item *dynamic.Router
+	name string
+}
+
+// middlewareWinners resolves, for every bare middleware name used by the
+// routers about to be copied, the one source key allowed to publish it on
+// this endpoint. Endpoint-scoped names drop the provider suffix, so foo@file
+// and foo@docker would both publish as foo-<endpoint>; before this resolution
+// whichever reference was copied first won, silently, and a router could run
+// the other provider's definition. Only definitions that could be published
+// at all compete (middlewareCopyable) and only those reachable from the
+// selected routers, directly or through copyable chains; an unused definition
+// takes nothing away. Among the competitors the smallest source key wins,
+// the same rule as for router names.
+func middlewareWinners(
+	res *dynamic.Configuration,
+	selected []routerCopy,
+	allowed map[string]struct{},
+) map[string]string {
+	reachable := make(map[string]struct{})
+	var visit func(ref string)
+
+	visit = func(ref string) {
+		if _, done := reachable[ref]; done {
+			return
+		}
+		reachable[ref] = struct{}{}
+
+		def := res.HTTP.Middlewares[ref]
+		if !middlewareCopyable(def, allowed) || def.Chain == nil {
+			return
+		}
+		for _, member := range def.Chain.Middlewares {
+			visit(member)
+		}
+	}
+	for _, sel := range selected {
+		for _, ref := range sel.item.Middlewares {
+			visit(ref)
+		}
+	}
+
+	candidates := make([]string, 0, len(reachable))
+	for ref := range reachable {
+		if publishableRef(ref) && middlewareCopyable(res.HTTP.Middlewares[ref], allowed) {
+			candidates = append(candidates, ref)
+		}
+	}
+	sort.Strings(candidates)
+
+	winners := make(map[string]string, len(candidates))
+	for _, ref := range candidates {
+		bare := strings.Split(ref, "@")[0]
+		if _, taken := winners[bare]; !taken {
+			winners[bare] = ref
+		}
+	}
+
+	return winners
+}
+
 func (c *Client) prepareResponse(res *dynamic.Configuration) *dynamic.Configuration {
 	return c.prepareResponseWithStats(res, nil)
 }
@@ -616,7 +799,10 @@ func (c *Client) prepareResponseWithStats(
 	keys := routerKeys(res)
 	sort.Strings(keys)
 
+	// First pass: decide which routers are published and under which name.
+	// Router names are settled here, before anything is copied.
 	winners := make(map[string]string, len(keys))
+	selected := make([]routerCopy, 0, len(keys))
 	for _, key := range keys {
 		item := res.HTTP.Routers[key]
 		if item == nil || strings.HasSuffix(key, "@internal") {
@@ -642,17 +828,28 @@ func (c *Client) prepareResponseWithStats(
 		}
 		winners[name] = key
 
+		if c.skipRouter(res, key, item, warnSeen, stats) {
+			continue
+		}
+		selected = append(selected, routerCopy{key: key, item: item, name: name})
+	}
+
+	// Second pass: copy. Middleware names are resolved for the whole set
+	// first, so a collision between two source middlewares never depends on
+	// which router is copied first.
+	mwWinners := middlewareWinners(res, selected, allowed)
+	for _, sel := range selected {
 		c.copyRouter(
 			res,
 			&output,
-			key,
-			item,
-			name,
+			sel.key,
+			sel.item,
+			sel.name,
 			endpoint,
 			redirectName,
 			allowed,
+			mwWinners,
 			warnSeen,
-			stats,
 		)
 	}
 
@@ -667,23 +864,22 @@ func (c *Client) prepareResponseWithStats(
 	return &output
 }
 
-// copyRouter applies publication checks to one source router and copies it,
-// with its service, middleware chain and optional -secure twin, into output.
-func (c *Client) copyRouter(
-	res, output *dynamic.Configuration,
+// skipRouter applies the publication checks that reject a whole router and
+// reports whether it must be skipped. The warnings and skip counters of these
+// checks belong to the first pass, so nothing is counted or logged twice.
+func (c *Client) skipRouter(
+	res *dynamic.Configuration,
 	key string,
 	item *dynamic.Router,
-	name, endpoint, redirectName string,
-	allowed map[string]struct{},
 	warnSeen map[string]struct{},
 	stats *PollStats,
-) {
+) bool {
 	if c.rejectByPolicy(key, item, warnSeen) {
 		if stats != nil {
 			stats.skip("policy")
 		}
 
-		return
+		return true
 	}
 
 	// A router whose declared service is leaf-local (@internal: the poll
@@ -697,7 +893,7 @@ func (c *Client) copyRouter(
 			stats.skip("internal service")
 		}
 
-		return
+		return true
 	}
 
 	service := res.HTTP.Services[key]
@@ -717,9 +913,24 @@ func (c *Client) copyRouter(
 			stats.skip(typ + " service")
 		}
 
-		return
+		return true
 	}
 
+	return false
+}
+
+// copyRouter copies one selected router, with its service, middleware chain
+// and optional -secure twin, into output. Every publication check has
+// already run (skipRouter).
+func (c *Client) copyRouter(
+	res, output *dynamic.Configuration,
+	key string,
+	item *dynamic.Router,
+	name, endpoint, redirectName string,
+	allowed map[string]struct{},
+	mwWinners map[string]string,
+	warnSeen map[string]struct{},
+) {
 	if output.HTTP == nil {
 		output.HTTP = &dynamic.HTTPConfiguration{
 			Routers:     make(map[string]*dynamic.Router),
@@ -752,6 +963,7 @@ func (c *Client) copyRouter(
 		endpoint,
 		key,
 		allowed,
+		mwWinners,
 		&c.warns,
 		warnSeen,
 	)
@@ -759,7 +971,7 @@ func (c *Client) copyRouter(
 		router.Middlewares = append(router.Middlewares, passed...)
 	}
 	output.HTTP.Routers[name] = router
-	output.HTTP.Services[name] = c.buildService(service)
+	output.HTTP.Services[name] = c.buildService(res.HTTP.Services[key])
 
 	c.addSecureTwin(output, item, router, name, redirectName, passed)
 }
