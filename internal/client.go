@@ -732,11 +732,32 @@ type routerCopy struct {
 // selected routers, directly or through copyable chains; an unused definition
 // takes nothing away. Among the competitors the smallest source key wins,
 // the same rule as for router names.
+//
+// Chains are settled first (N1): the chain competition runs over every
+// copyable chain a selected router can reach, and only then do the members
+// of the WINNING chains enter the competition for the remaining names. A
+// chain that loses its own name must not lend its members a vote:
+// chain@file=[allow@docker] losing "chain" to chain@docker would otherwise
+// put allow@docker into the pool and take the published "allow" name away
+// from the allow@file a router references directly.
 func middlewareWinners(
 	res *dynamic.Configuration,
 	selected []routerCopy,
 	allowed map[string]struct{},
 ) map[string]string {
+	// Phase 1: every copyable chain reachable from the selected routers,
+	// directly or through other copyable chains, competes for its bare name.
+	chains := reachableChains(res, selected, allowed)
+	chainRefs := make([]string, 0, len(chains))
+	for ref := range chains {
+		chainRefs = append(chainRefs, ref)
+	}
+	chainWinners := smallestKeyWinners(chainRefs)
+
+	// Phase 2: the refs that may compete for a published name: the direct
+	// references of the selected routers, then members of chains that won
+	// their own bare name -- and of winning chains among those members, and
+	// so on. The cycle guard walks the same graph as reachableChains.
 	reachable := make(map[string]struct{})
 	var visit func(ref string)
 
@@ -749,6 +770,9 @@ func middlewareWinners(
 		def := res.HTTP.Middlewares[ref]
 		if !middlewareCopyable(def, allowed) || def.Chain == nil {
 			return
+		}
+		if chainWinners[strings.Split(ref, "@")[0]] != ref {
+			return // a losing chain lends its members no vote (N1)
 		}
 		for _, member := range def.Chain.Middlewares {
 			visit(member)
@@ -766,10 +790,50 @@ func middlewareWinners(
 			candidates = append(candidates, ref)
 		}
 	}
-	sort.Strings(candidates)
 
-	winners := make(map[string]string, len(candidates))
-	for _, ref := range candidates {
+	return smallestKeyWinners(candidates)
+}
+
+// reachableChains collects every copyable chain the selected routers can
+// reach, directly or through other copyable chains, guarding against cycles.
+func reachableChains(
+	res *dynamic.Configuration,
+	selected []routerCopy,
+	allowed map[string]struct{},
+) map[string]struct{} {
+	chains := make(map[string]struct{})
+	var findChains func(ref string)
+
+	findChains = func(ref string) {
+		if _, done := chains[ref]; done {
+			return
+		}
+
+		def := res.HTTP.Middlewares[ref]
+		if !middlewareCopyable(def, allowed) || def.Chain == nil {
+			return
+		}
+		chains[ref] = struct{}{}
+		for _, member := range def.Chain.Middlewares {
+			findChains(member)
+		}
+	}
+	for _, sel := range selected {
+		for _, ref := range sel.item.Middlewares {
+			findChains(ref)
+		}
+	}
+
+	return chains
+}
+
+// smallestKeyWinners maps every bare name to the smallest source key among
+// refs, the same rule as for router names. The slice is sorted in place.
+func smallestKeyWinners(refs []string) map[string]string {
+	sort.Strings(refs)
+
+	winners := make(map[string]string, len(refs))
+	for _, ref := range refs {
 		bare := strings.Split(ref, "@")[0]
 		if _, taken := winners[bare]; !taken {
 			winners[bare] = ref
