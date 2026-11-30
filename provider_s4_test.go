@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,18 +19,6 @@ import (
 
 	"github.com/mikolaj-kow/traefik-provider/internal"
 )
-
-// captureLogs redirects the standard logger for one test and restores it.
-func captureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-
-	buf := new(bytes.Buffer)
-	old := log.Writer()
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(old) })
-
-	return buf
-}
 
 // captureStdout swaps os.Stdout for a pipe and returns a flusher. The status
 // line goes to stdout so Traefik logs it at DEBUG rather than ERROR.

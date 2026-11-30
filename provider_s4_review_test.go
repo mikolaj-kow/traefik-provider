@@ -57,6 +57,63 @@ func TestApplyFailSafe_expiredBeatsIncompletePoll(t *testing.T) {
 	require.NotContains(t, payload.HTTP.Routers, "expired@file")
 }
 
+// TestApplyFailSafe_emptyLastGood covers both sides of the empty-snapshot
+// finding: a snapshot cached when nobody answered must not be published as if
+// it were healthy, but a fresh empty snapshot must still replace lastGood so
+// already-withdrawn routers cannot be resurrected later.
+func TestApplyFailSafe_emptyLastGood(t *testing.T) {
+	t.Run("all endpoints failed cannot silence a later incomplete poll", func(t *testing.T) {
+		empty := &dynamic.Configuration{}
+		p := &Provider{config: new(internal.Config)}
+		first := dynamic.JSONPayload{Configuration: empty}
+		p.applyFailSafe(pollResult{config: empty, complete: true, reached: 0}, &first)
+
+		require.True(t, emptyPublication(p.lastGood),
+			"a poll nobody answered must not cache an empty snapshot as lastGood")
+		require.True(t, emptyPublication(first.Configuration))
+
+		collected := configWithRouters("healthy@file")
+		second := dynamic.JSONPayload{Configuration: collected}
+		p.applyFailSafe(pollResult{config: collected, complete: false}, &second)
+
+		require.Same(t, collected, second.Configuration,
+			"an empty lastGood must not silence routers collected in a later incomplete poll")
+	})
+
+	t.Run("fresh empty snapshot still withdraws old routers", func(t *testing.T) {
+		old := configWithRouters("old@file")
+		empty := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+			Routers:     make(map[string]*dynamic.Router),
+			Services:    make(map[string]*dynamic.Service),
+			Middlewares: make(map[string]*dynamic.Middleware),
+		}}
+		p := &Provider{config: new(internal.Config), lastGood: old}
+		first := dynamic.JSONPayload{Configuration: empty}
+		p.applyFailSafe(pollResult{config: empty, complete: true, reached: 1}, &first)
+
+		require.Same(t, empty, p.lastGood,
+			"a fresh empty snapshot must overwrite lastGood")
+		require.Same(t, empty, first.Configuration)
+
+		// A later poll is incomplete because one endpoint panicked. The
+		// responder has no routers either, so the collected snapshot is
+		// empty: the withdrawal must stand, never the cached old routers.
+		collected := &dynamic.Configuration{HTTP: &dynamic.HTTPConfiguration{
+			Routers:     make(map[string]*dynamic.Router),
+			Services:    make(map[string]*dynamic.Service),
+			Middlewares: make(map[string]*dynamic.Middleware),
+		}}
+		second := dynamic.JSONPayload{Configuration: collected}
+		p.applyFailSafe(pollResult{config: collected, complete: false}, &second)
+
+		require.True(t, emptyPublication(second.Configuration),
+			"a later incomplete poll must publish the withdrawal, not the old routers")
+		require.NotContains(t, second.HTTP.Routers, "old@file")
+		require.Same(t, empty, p.lastGood,
+			"an incomplete poll must not restore the old routers into lastGood")
+	})
+}
+
 func TestApplyFailSafe_otherBranches(t *testing.T) {
 	t.Run("incomplete poll without staleTimeout keeps lastGood", func(t *testing.T) {
 		good := configWithRouters("good@file")

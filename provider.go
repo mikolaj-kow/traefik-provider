@@ -296,16 +296,22 @@ func (p *Provider) applyFailSafe(result pollResult, payload *dynamic.JSONPayload
 			result.failed,
 		)
 		p.lastGood = result.config
-	case !result.complete && p.lastGood != nil:
+	case !result.complete && !emptyPublication(p.lastGood):
 		log.Print("poll did not reach every endpoint; keeping last known configuration")
 		payload.Configuration = p.lastGood
 	case result.complete && result.stale > 0 && result.reached == 0:
 		p.lastGood = result.config
-	case result.complete && result.reached == 0 && p.lastGood != nil:
+	case result.complete && result.reached == 0 && !emptyPublication(p.lastGood):
 		log.Print("every endpoint failed; keeping last known configuration")
 		payload.Configuration = p.lastGood
 	case result.complete:
-		p.lastGood = result.config
+		// A fresh but empty snapshot must replace lastGood: without that,
+		// a later incomplete poll would resurrect routers that are already
+		// withdrawn. A poll where nobody answered (reached==0) must not turn
+		// a good lastGood into an empty one instead.
+		if result.reached > 0 {
+			p.lastGood = result.config
+		}
 	default:
 		log.Print("first poll incomplete; publishing whatever was collected")
 	}
