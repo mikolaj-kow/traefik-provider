@@ -201,33 +201,77 @@ func (p *Policy) rejectRouter(item *dynamic.Router) string {
 // truncated configuration, and FetchRaw treats the endpoint as failed so the
 // fail-safe keeps the last good configuration.
 //
+// Routers whose bare name ends in @internal are not counted (N2): the plugin
+// skips them unconditionally (api@internal, noop@internal, ping@internal),
+// so an honest leaf carrying many of them must not lose its whole snapshot
+// at the next upgrade. Routers the policy would filter DO count: the plugin
+// still processes them.
+//
 // The limit holds in EVERY policy mode, including off and a missing policy
 // block: it bounds what one leaf can push into the hub's memory and routing
 // table, which does not depend on whether the operator filters by host.
-func (p *Policy) snapshotRejected(key string, res *dynamic.Configuration) error {
-	routers := 0
-	if res != nil && res.HTTP != nil {
-		routers = len(res.HTTP.Routers)
-	}
+//
+// The WARN goes through the endpoint's warn dedupe (N3): a snapshot that
+// stays over the limit would otherwise repeat the same line on every poll.
+// warns is the endpoint's warnDedupe, as held by the polling client; the
+// dedupe key is pruned by the next accepted snapshot, which re-arms the
+// warning (see warnDedupe.prune in prepareResponseWithStats). A nil warns
+// keeps the old unconditional logging for direct policy checks.
+func (p *Policy) snapshotRejected(
+	key string,
+	res *dynamic.Configuration,
+	warns *warnDedupe,
+) error {
+	routers := countedSnapshotRouters(res)
+	limit := p.maxRouters()
 
-	if routers <= p.maxRouters() {
+	if routers <= limit {
 		return nil
 	}
 
-	log.Printf(
-		"WARN: endpoint %s snapshot rejected: %d routers exceed maxRouters %d",
-		key,
-		routers,
-		p.maxRouters(),
-	)
+	if warns != nil {
+		warns.once(
+			nil,
+			"snapshot-rejected:"+key,
+			"endpoint %s snapshot rejected: %d routers exceed maxRouters %d",
+			key,
+			routers,
+			limit,
+		)
+	} else {
+		log.Printf(
+			"WARN: endpoint %s snapshot rejected: %d routers exceed maxRouters %d",
+			key,
+			routers,
+			limit,
+		)
+	}
 
 	return fmt.Errorf(
 		"%w: too many routers from %s (%d > %d)",
 		ErrPolicyRejected,
 		key,
 		routers,
-		p.maxRouters(),
+		limit,
 	)
+}
+
+// countedSnapshotRouters counts the routers of a snapshot against maxRouters:
+// everything except the @internal routers the plugin skips unconditionally.
+func countedSnapshotRouters(res *dynamic.Configuration) int {
+	if res == nil || res.HTTP == nil {
+		return 0
+	}
+
+	routers := 0
+	for name := range res.HTTP.Routers {
+		if strings.HasSuffix(name, "@internal") {
+			continue
+		}
+		routers++
+	}
+
+	return routers
 }
 
 // copyPolicy duplicates a policy block and validates it.

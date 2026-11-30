@@ -471,7 +471,7 @@ func TestPolicy_maxRoutersDefault(t *testing.T) {
 	pol := &Policy{Mode: policyEnforce, RequireHost: &requireHost}
 
 	require.Equal(t, DefaultMaxRouters, pol.maxRouters())
-	require.NoError(t, pol.snapshotRejected("leaf", &dynamic.Configuration{}))
+	require.NoError(t, pol.snapshotRejected("leaf", &dynamic.Configuration{}, nil))
 }
 
 func TestPolicy_snapshotRejection(t *testing.T) {
@@ -567,13 +567,13 @@ func TestPolicy_snapshotLimitHoldsInEveryMode(t *testing.T) {
 
 			require.NoError(
 				t,
-				tt.policy.snapshotRejected("leaf", atLimit),
+				tt.policy.snapshotRejected("leaf", atLimit, nil),
 				"%d routers pass",
 				DefaultMaxRouters,
 			)
 			require.Zero(t, logs.String())
 
-			err := tt.policy.snapshotRejected("leaf", overLimit)
+			err := tt.policy.snapshotRejected("leaf", overLimit, nil)
 			require.ErrorIs(t, err, ErrPolicyRejected)
 			require.Contains(
 				t,
@@ -587,9 +587,66 @@ func TestPolicy_snapshotLimitHoldsInEveryMode(t *testing.T) {
 	t.Run("configured limit applies with the mode off", func(t *testing.T) {
 		off := &Policy{Mode: policyOff, MaxRouters: 5}
 
-		require.NoError(t, off.snapshotRejected("leaf", manyRoutersSnapshot(5)))
-		require.ErrorIs(t, off.snapshotRejected("leaf", manyRoutersSnapshot(6)), ErrPolicyRejected)
+		require.NoError(t, off.snapshotRejected("leaf", manyRoutersSnapshot(5), nil))
+		require.ErrorIs(
+			t,
+			off.snapshotRejected("leaf", manyRoutersSnapshot(6), nil),
+			ErrPolicyRejected,
+		)
 	})
+}
+
+// mixedRoutersSnapshot builds a leaf snapshot with n own routers and m
+// @internal routers, as every real leaf carries (api@internal, the dashboard,
+// the ping entry point).
+func mixedRoutersSnapshot(n, internal int) *dynamic.Configuration {
+	res := manyRoutersSnapshot(n)
+	for i := range internal {
+		key := fmt.Sprintf("extra%02d@internal", i)
+		res.HTTP.Routers[key] = &dynamic.Router{
+			EntryPoints: []string{"traefik"},
+			Service:     "api@internal",
+			Rule:        fmt.Sprintf("PathPrefix(`/extra%02d`)", i),
+		}
+	}
+
+	return res
+}
+
+// N2: the counter behind maxRouters covers only the routers the plugin would
+// process. @internal routers are skipped unconditionally, so they must not
+// push an honest leaf over the limit (a leaf with 496 own and just 5
+// @internal routers used to lose its whole snapshot at the default limit);
+// routers the policy filters still count, because they cost processing.
+func TestPolicy_maxRoutersCountsNonInternalRouters(t *testing.T) {
+	pol := &Policy{} // mode off, default limit
+
+	// 496 own + 5 @internal = 501 map entries: the old total rejected this.
+	require.NoError(
+		t,
+		pol.snapshotRejected("leaf", mixedRoutersSnapshot(496, 5), nil),
+		"@internal routers must not count against the limit",
+	)
+	// Whatever the mix, @internal routers alone can never reject a snapshot.
+	require.NoError(
+		t,
+		pol.snapshotRejected("leaf", mixedRoutersSnapshot(0, DefaultMaxRouters+25), nil),
+	)
+	// Negative control: own routers above the limit are still rejected.
+	require.ErrorIs(
+		t,
+		pol.snapshotRejected("leaf", mixedRoutersSnapshot(DefaultMaxRouters+1, 40), nil),
+		ErrPolicyRejected,
+	)
+
+	// Configured limit, both directions.
+	off := &Policy{Mode: policyOff, MaxRouters: 6}
+	require.NoError(t, off.snapshotRejected("leaf", mixedRoutersSnapshot(6, 40), nil))
+	require.ErrorIs(
+		t,
+		off.snapshotRejected("leaf", mixedRoutersSnapshot(7, 40), nil),
+		ErrPolicyRejected,
+	)
 }
 
 // A3 at the fetch level, the exact reported case: with no policy block (mode
@@ -661,6 +718,71 @@ func TestFetchRaw_maxRoutersWithPolicyOff(t *testing.T) {
 	require.True(t, stats.Fresh)
 	require.False(t, stats.Failed)
 	require.Equal(t, DefaultMaxRouters, stats.Published)
+}
+
+// N3: a snapshot that stays over the limit is rejected on every poll, and the
+// WARN used to repeat with it. It is emitted through the endpoint's warn
+// dedupe: once when the endpoint enters the rejected state, again only after
+// a snapshot within the limit came back (which prunes the dedupe key).
+func TestFetchRaw_snapshotRejectionWarnsOnce(t *testing.T) {
+	var body atomic.Pointer[[]byte]
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(*body.Load())
+	}))
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+
+	logs := nsCaptureLogs(t)
+
+	leaf := srv.Listener.Addr().(*net.TCPAddr)
+	cfg := &Config{
+		ConnTimeout:  defaultTestConnTimeout,
+		PollInterval: defaultTestPollInterval,
+		Endpoints: []Endpoint{
+			{Host: leaf.IP.String(), API: leaf.Port, WEB: 1},
+		},
+	}
+	clients, err := cfg.PrepareClients(t.Context())
+	require.NoError(t, err)
+
+	serve := func(n int) {
+		data, marshalErr := json.Marshal(manyRoutersSnapshot(n).HTTP)
+		require.NoError(t, marshalErr)
+		body.Store(&data)
+	}
+
+	const warn = "snapshot rejected: 501 routers exceed maxRouters 500"
+	reject := func() {
+		serve(DefaultMaxRouters + 1)
+		out := make(chan *dynamic.Configuration, 1)
+		require.ErrorIs(t, clients[0].FetchRaw(t.Context(), out), ErrPolicyRejected)
+		require.Len(t, out, 1)
+		require.Nil(t, <-out, "a rejected snapshot publishes nothing")
+	}
+
+	reject()
+	reject()
+	reject()
+	require.Equal(
+		t,
+		1,
+		strings.Count(logs.String(), warn),
+		"steady-state rejection warns once, not once per poll",
+	)
+
+	// A snapshot within the limit prunes the dedupe key: the next rejection
+	// is a new episode and warns again, exactly once.
+	serve(DefaultMaxRouters)
+	out := make(chan *dynamic.Configuration, 1)
+	require.NoError(t, clients[0].FetchRaw(t.Context(), out))
+	require.Len(t, out, 1)
+	require.NotNil(t, <-out)
+
+	reject()
+	require.Equal(t, 2, strings.Count(logs.String(), warn), "re-armed after recovery")
 }
 
 func TestPrepareClients_perEndpointPolicy(t *testing.T) {

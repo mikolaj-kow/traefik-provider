@@ -1097,7 +1097,9 @@ func (c *Client) FetchRaw(ctx context.Context, out chan<- *dynamic.Configuration
 		c.emit(ctx, out, nil)
 
 		return fmt.Errorf("(client:%q): %w", c.Endpoint(), ErrEmptyResponse)
-	} else if sizeErr := c.policy.snapshotRejected(c.Endpoint(), res); sizeErr != nil {
+	} else if sizeErr := c.policy.snapshotRejected(c.Endpoint(), res, &c.warns); sizeErr != nil {
+		// N3: the WARN went out through the endpoint's dedupe and is pruned
+		// by the next accepted snapshot, which re-arms it.
 		err = fmt.Errorf("(client:%q): %w", c.Endpoint(), sizeErr)
 	} else {
 		stats := PollStats{Fresh: true}
