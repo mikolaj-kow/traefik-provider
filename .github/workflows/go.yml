@@ -255,8 +255,9 @@ jobs:
           # Manifest v2 jest wymagany; nie robimy backportu pod Yaegi v1.
           grep -q '^runtimeVersion: v2' "$PLUGIN/.traefik.yml"
 
+      # Wydluzona kampania: >=100k execs targetu z CI, 0 crashy.
       - name: Fuzz S2 rule tokenizer
-        run: go test ./internal -run '^$' -fuzz '^FuzzCheckRule$' -fuzztime=10s
+        run: go test ./internal -run '^$' -fuzz '^FuzzCheckRule$' -fuzztime=90s
 
       - name: Run security scenarios
         env:
@@ -264,7 +265,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$TP_E2E_LOG_DIR"
-          for scenario in baseline enforce warn tls-auth badpin noauth insecure panic stale secure middleware; do
+          for scenario in baseline enforce warn tls-auth badpin noauth insecure panic stale secure middleware \
+            flapping malformed-json truncated-json slow-endpoint all-down all-down-ttl warn-dedupe pin-rotate; do
             echo "===== security scenario: $scenario ====="
             TRAEFIK_BIN="$RUNNER_TEMP/traefik" bash e2e/run.sh "$scenario"
           done

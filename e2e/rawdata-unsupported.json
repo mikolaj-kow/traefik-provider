@@ -1,0 +1,28 @@
+{
+  "routers": {
+    "whoami@file": {
+      "entryPoints": ["web"],
+      "service": "whoami@file",
+      "rule": "Host(`whoami.example.com`)",
+      "priority": 21,
+      "status": "enabled"
+    },
+    "weighted@file": {
+      "entryPoints": ["web"],
+      "service": "weighted@file",
+      "rule": "Host(`weighted.example.com`)",
+      "priority": 10,
+      "status": "enabled"
+    }
+  },
+  "services": {
+    "whoami@file": {
+      "loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]}
+    },
+    "weighted@file": {
+      "weighted": {
+        "services": [{"name": "whoami@file", "weight": 1}]
+      }
+    }
+  }
+}

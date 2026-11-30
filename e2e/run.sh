@@ -2,7 +2,9 @@
 # One security E2E scenario against a real Traefik v3.8.0 binary (Yaegi v2).
 #
 # Usage: TRAEFIK_BIN=/path/to/traefik bash e2e/run.sh <scenario>
-# Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale secure middleware
+# Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale
+# secure middleware flapping malformed-json truncated-json slow-endpoint
+# all-down all-down-ttl warn-dedupe pin-rotate
 #
 # Everything generated at runtime lives in a temporary directory: no logs,
 # PIDs, keys or plugin copies are written into the repository.
@@ -177,6 +179,79 @@ audit_logs() {
   [[ -z "$hits" ]] || fail "secret material leaked into logs: $hits"
 }
 
+# Chaos scenarios must finish without a recovered panic. The `panic` scenario
+# is deliberately excluded; it is the only one that injects one on purpose.
+audit_no_panic() {
+  local hits
+  hits="$(grep -nE 'panic in poll cycle|panic in plugin routine|panic in fetch|runtime error:' \
+    "$WORK/traefik.log" 2>/dev/null || true)"
+  [[ -z "$hits" ]] || fail "panic in chaos scenario: $hits"
+}
+
+# Stronger secret audit for the certificate-rotation scenario: no PEM blocks,
+# no PEM-shaped base64 body and no auth token anywhere in the captured logs.
+audit_secret_material() {
+  local hits
+  hits="$(grep -nE 'BEGIN CERTIFICATE|PRIVATE KEY|-----BEGIN|MIID[A-Za-z0-9+/]{20,}' \
+    "$WORK"/*.log 2>/dev/null || true)"
+  [[ -z "$hits" ]] || fail "cert/key material leaked into logs: $hits"
+  hits="$(grep -nF -- "$SECRET" "$WORK"/*.log 2>/dev/null || true)"
+  [[ -z "$hits" ]] || fail "auth token leaked into logs: $hits"
+}
+
+log_count() {
+  local count
+  count="$(grep -cF -- "$1" "$WORK/traefik.log" 2>/dev/null || true)"
+  printf '%s' "${count:-0}"
+}
+
+# Poll cadence and dedupe assertions need counts, not just presence. Steps are
+# 0.25s so every helper has its own bounded wait (120 steps = 30s).
+wait_log_count() {
+  local needle="$1" want="$2" steps="${3:-120}" count=0 i
+  for i in $(seq 1 "$steps"); do
+    count="$(log_count "$needle")"
+    (( count >= want )) && return 0
+    sleep 0.25
+  done
+  fail "expected >= $want log lines matching '$needle', got $count"
+}
+
+wait_new_log_count() {
+  local needle="$1" before="$2" steps="${3:-120}" count=0 i
+  for i in $(seq 1 "$steps"); do
+    count="$(log_count "$needle")"
+    (( count > before )) && return 0
+    sleep 0.25
+  done
+  fail "no new log line matching '$needle' after $before"
+}
+
+# Two fixed strings on one log line: used to prove the explicit empty config
+# reaches the plugin provider, not just that the router list happens to shrink.
+wait_log_pair() {
+  local first="$1" second="$2" steps="${3:-120}" i
+  for i in $(seq 1 "$steps"); do
+    if grep -F -- "$first" "$WORK/traefik.log" 2>/dev/null | grep -Fq -- "$second"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  fail "no log line containing both '$first' and '$second'"
+}
+
+# Sample the published configuration throughout an outage: a single snapshot
+# taken after recovery would not prove that no router vanished mid-outage.
+router_present_for() {
+  local seconds="$1" router="$2" i
+  for i in $(seq 1 "$seconds"); do
+    if ! api_ready || ! has_router "$router"; then
+      fail "router '$router' disappeared from published configuration during outage"
+    fi
+    sleep 1
+  done
+}
+
 prepare_plugin_root
 
 case "$SCENARIO" in
@@ -319,6 +394,207 @@ case "$SCENARIO" in
     jq -r --arg m "$allowlist" \
       '"published \($m): \(.middlewares[$m].ipAllowList | tojson)"' \
       "$WORK/api.json"
+    ;;
+  flapping)
+    render_static baseline
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    wait_log 'poll: endpoints 1/1 reached'
+
+    # Down: the listener is closed, so the poll fails with ECONNREFUSED.
+    # Fail-safe must keep the last good config for the whole outage.
+    printf 'refuse\n' > "$WORK/mock-mode"
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1)' 2 160
+    wait_log_count 'every endpoint failed; keeping last known configuration' 2 160
+    router_present_for 4 'whoami-127_0_0_1__18080'
+    no_log 'stale snapshot expired'
+
+    # Up: recovery must happen within two poll intervals of the restore,
+    # counted from the status lines rather than from wall-clock time.
+    printf 'default\n' > "$WORK/mock-mode"
+    before="$(log_count 'poll: ')"
+    ok_before="$(log_count 'poll: endpoints 1/1 reached')"
+    wait_new_log_count 'poll: endpoints 1/1 reached' "$ok_before" 160
+    after="$(log_count 'poll: ')"
+    (( after - before <= 2 )) || fail "recovery needed $((after - before)) polls (max 2)"
+
+    # Repeat the down/up cycle against the same provider instance.
+    printf 'refuse\n' > "$WORK/mock-mode"
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1)' 4 200
+    router_present_for 3 'whoami-127_0_0_1__18080'
+    printf 'default\n' > "$WORK/mock-mode"
+    before="$(log_count 'poll: ')"
+    ok_before="$(log_count 'poll: endpoints 1/1 reached')"
+    wait_new_log_count 'poll: endpoints 1/1 reached' "$ok_before" 160
+    after="$(log_count 'poll: ')"
+    (( after - before <= 2 )) || fail "second recovery needed $((after - before)) polls (max 2)"
+
+    audit_no_panic
+    ;;
+  malformed-json)
+    render_static baseline
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    before="$(log_count 'poll: endpoints 1/1 reached')"
+    printf 'malformed\n' > "$WORK/mock-mode"
+    wait_log_count 'could not decode response' 1 160
+    wait_log_count 'every endpoint failed; keeping last known configuration' 1 160
+    router_present_for 3 'whoami-127_0_0_1__18080'
+    no_log 'stale snapshot expired'
+
+    printf 'default\n' > "$WORK/mock-mode"
+    wait_new_log_count 'poll: endpoints 1/1 reached' "$before" 160
+    wait_router 'whoami-127_0_0_1__18080'
+    audit_no_panic
+    ;;
+  truncated-json)
+    render_static baseline
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    before="$(log_count 'poll: endpoints 1/1 reached')"
+    printf 'truncated\n' > "$WORK/mock-mode"
+    wait_log_count 'could not decode response' 1 160
+    wait_log 'unexpected EOF'
+    wait_log_count 'every endpoint failed; keeping last known configuration' 1 160
+    router_present_for 3 'whoami-127_0_0_1__18080'
+    no_log 'stale snapshot expired'
+
+    printf 'default\n' > "$WORK/mock-mode"
+    wait_new_log_count 'poll: endpoints 1/1 reached' "$before" 160
+    wait_router 'whoami-127_0_0_1__18080'
+    audit_no_panic
+    ;;
+  slow-endpoint)
+    render_static slow
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    wait_log 'poll: endpoints 1/1 reached'
+    before="$(log_count 'poll: endpoints 1/1 reached')"
+
+    # The mock replies after 2s, connTimeout is 300ms: the fetch must time
+    # out. Three failed polls in a short window prove the 1s tick cadence is
+    # preserved instead of one poll blocking for the full response delay.
+    printf 'slow\n' > "$WORK/mock-mode"
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1)' 1 160
+    first="$(date +%s)"
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1)' 3 200
+    third="$(date +%s)"
+    span=$((third - first))
+    (( span >= 2 && span <= 7 )) || fail "poll cadence broken: 2 more failed polls took ${span}s"
+    wait_log_count 'every endpoint failed; keeping last known configuration' 2 200
+    router_present_for 2 'whoami-127_0_0_1__18080'
+
+    printf 'default\n' > "$WORK/mock-mode"
+    wait_new_log_count 'poll: endpoints 1/1 reached' "$before" 200
+    wait_router 'whoami-127_0_0_1__18080'
+    audit_no_panic
+    ;;
+  all-down)
+    render_static baseline
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    wait_log 'poll: endpoints 1/1 reached'
+    before="$(log_count 'poll: endpoints 1/1 reached')"
+
+    # No staleTimeout in this config: client.go keeps no expiring cache, and
+    # the provider must hold lastGood indefinitely (no TTL withdrawal).
+    printf 'refuse\n' > "$WORK/mock-mode"
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1)' 4 200
+    wait_log_count 'every endpoint failed; keeping last known configuration' 4 200
+    router_present_for 5 'whoami-127_0_0_1__18080'
+    no_log 'stale snapshot expired'
+    no_log 'stale timeout elapsed'
+
+    printf 'default\n' > "$WORK/mock-mode"
+    wait_new_log_count 'poll: endpoints 1/1 reached' "$before" 160
+    wait_router 'whoami-127_0_0_1__18080'
+    audit_no_panic
+    ;;
+  all-down-ttl)
+    render_static stale
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    wait_log 'poll: endpoints 1/1 reached'
+
+    printf 'refuse\n' > "$WORK/mock-mode"
+    wait_log_count 'poll: endpoints 0/1 reached (stale 1, failed 0)' 1 160
+    router_present_for 3 'whoami-127_0_0_1__18080'
+
+    # TTL path: client.go expires the cached snapshot, the provider publishes
+    # an explicit empty configuration and Traefik withdraws the routers.
+    wait_log 'stale snapshot expired after 5s'
+    wait_log 'stale timeout elapsed for 1 endpoint(s)'
+    # Traefik inserts ANSI resets inside the key=value pair, so match the
+    # provider name as a separate fixed string on the same line.
+    wait_log_pair '{"http":{},"tcp":{},"udp":{}}' 'plugin-traefik-provider'
+    wait_no_router 'whoami-127_0_0_1__18080'
+    wait_log 'poll: endpoints 0/1 reached (stale 0, failed 1), routers 0 published'
+
+    printf 'default\n' > "$WORK/mock-mode"
+    wait_log 'poll: endpoints 1/1 reached'
+    wait_router 'whoami-127_0_0_1__18080'
+    audit_no_panic
+    ;;
+  warn-dedupe)
+    render_static baseline
+    start_plain_mock default
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18080'
+    warn='router "weighted@file" skipped: service "weighted@file" type "weighted" cannot be copied to this provider'
+
+    # A persistent unsupported-service condition warns once, even across
+    # several consecutive polls (commit 899dd7e).
+    before="$(log_count 'poll: ')"
+    printf 'unsupported\n' > "$WORK/mock-mode"
+    wait_log "$warn"
+    wait_log_count 'poll: ' $((before + 3)) 200
+    (( $(log_count "$warn") == 1 )) || fail "steady-state WARN repeated: $(log_count "$warn")"
+
+    # The condition disappears: prune re-arms the dedupe key.
+    printf 'default\n' > "$WORK/mock-mode"
+    cleared="$(log_count 'poll: ')"
+    wait_log_count 'poll: ' $((cleared + 2)) 160
+    (( $(log_count "$warn") == 1 )) || fail "WARN changed while condition was absent"
+
+    # Its return must produce exactly one new WARN, then stay quiet again.
+    printf 'unsupported\n' > "$WORK/mock-mode"
+    wait_log_count "$warn" 2 200
+    rearmed="$(log_count 'poll: ')"
+    wait_log_count 'poll: ' $((rearmed + 2)) 160
+    (( $(log_count "$warn") == 2 )) || fail "re-armed WARN repeated: $(log_count "$warn")"
+    wait_router 'whoami-127_0_0_1__18080'
+    audit_no_panic
+    ;;
+  pin-rotate)
+    gen_certs
+    render_static tls-auth
+    start_tls_mock a
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18082'
+    grep -qF 'token_present=True' "$WORK/tls-mock.log" 2>/dev/null || fail "auth header not sent"
+
+    # Rotate the leaf certificate while the provider is running: pinning must
+    # reject it, lastGood must stay published and no key/cert PEM may appear.
+    printf 'b\n' > "$WORK/tls-cert-mode"
+    wait_log 'certificate pin mismatch'
+    wait_log 'keeping last known configuration'
+    wait_router 'whoami-127_0_0_1__18082'
+    audit_secret_material
+    audit_no_panic
     ;;
   *)
     fail "unknown scenario '$SCENARIO'"

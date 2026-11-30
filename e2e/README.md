@@ -39,6 +39,14 @@ Scenarios (one process pair each, ports 8080/5180/5181/18080/18082):
 | `stale` | Leaf goes down → stale status line, TTL expiry, routers withdrawn |
 | `secure` | `secureEntryPoints` → `-secure` router with the configured certResolver |
 | `middleware` | Leaf `ipAllowList@file` is copied under the endpoint-suffixed name, router reference rewritten and `sourceRange` preserved; `forwardAuth` stays out; the leaf-local `api-rawdata` router (`api@internal`) is skipped silently — never published, never warned |
+| `flapping` | Two down/up cycles with the listener closed (ECONNREFUSED): fail-safe holds lastGood throughout each outage, recovery within two polls, no panic |
+| `malformed-json` | HTTP 200 with undecodable body → decode failure, lastGood held, recovery on healthy response |
+| `truncated-json` | Valid JSON prefix cut inside an object → `unexpected EOF`, lastGood held, recovery |
+| `slow-endpoint` | Mock replies after 2s with `connTimeout: 300ms` → poll times out, 1s tick cadence preserved, lastGood held, recovery |
+| `all-down` | Default config (no `staleTimeout`) → no expiring cache, routers stay published through a long outage without a TTL withdrawal |
+| `all-down-ttl` | `staleTimeout: 5s` → stale served until TTL, then an explicit empty config withdraws the routers; recovery when the endpoint returns |
+| `warn-dedupe` | Unsupported-service WARN logs once across a steady condition, re-arms after the condition disappears and returns |
+| `pin-rotate` | Leaf certificate rotates mid-run → pin mismatch, lastGood kept, zero PEM/key or token material in logs |
 
 Every scenario audits its own logs for Yaegi guardrail errors, leaked secrets
 (token sentinel / PEM markers) and provider stop errors. `audit.sh` repeats the
@@ -46,6 +54,8 @@ audit across all collected CI logs and verifies Yaegi v2 evidence.
 
 `panic` is the only scenario that sets `TP_S4_PANIC_PROBE`; the hook in
 `provider.go` is inert otherwise and is to be removed before an upstream PR.
+The chaos scenarios add `audit_no_panic` (and `pin-rotate` adds
+`audit_secret_material`) on top of the common `audit_logs`.
 
 All generated files (certificates, logs, rendered static config, API snapshots)
 live in `mktemp -d` directories and are deleted on exit. Nothing from a test

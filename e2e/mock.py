@@ -1,20 +1,30 @@
-"""Fake leaf Traefik API for the security E2E scenarios.
+"""Fake leaf Traefik API for the security and chaos E2E scenarios.
 
 No logs, PID files or fixtures are written by the mock itself. The active mode
-can be changed while the process runs by rewriting TP_MOCK_MODE_FILE (used by
-the staleTimeout scenario to take the leaf down).
+can be changed while the process runs by rewriting TP_MOCK_MODE_FILE. Chaos
+modes: refuse (no listener -> TCP connection refused), malformed/truncated
+(HTTP 200 with undecodable JSON), slow (sleep past connTimeout) and unsupported
+(a router with a weighted service that produces a steady-state WARN).
 """
 
 import http.server
 import os
 import socketserver
+import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = open(os.path.join(ROOT, "rawdata.json"), "rb").read()
 MIDDLEWARE_FIXTURE = open(os.path.join(ROOT, "rawdata-middleware.json"), "rb").read()
+UNSUPPORTED_FIXTURE = open(os.path.join(ROOT, "rawdata-unsupported.json"), "rb").read()
 MODE_FILE = os.environ.get("TP_MOCK_MODE_FILE")
 MODE = os.environ.get("TP_MOCK_MODE", "default")
 PORT = int(os.environ.get("TP_MOCK_PORT", "18080"))
+SLOW_SECONDS = float(os.environ.get("TP_MOCK_SLOW_SECONDS", "2"))
+
+# Both bodies carry HTTP 200: the provider must fail on JSON decoding, not on
+# the status code. The truncated one is a valid prefix cut inside an object.
+MALFORMED = b'not-json\n{{{ "routers": '
+TRUNCATED = b'{"routers":{"whoami@file":{"entryPoints":["web"],"service":'
 
 # Two routers used by the S2 policy scenarios: sso has a disallowed host, ok
 # is the control that must always survive filtering.
@@ -72,6 +82,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, S4_SECURE)
         if current == "middleware":
             return self.answer(200, MIDDLEWARE_FIXTURE)
+        if current == "unsupported":
+            return self.answer(200, UNSUPPORTED_FIXTURE)
+        if current == "malformed":
+            return self.answer(200, MALFORMED)
+        if current == "truncated":
+            return self.answer(200, TRUNCATED)
+        if current == "slow":
+            time.sleep(SLOW_SECONDS)
+            return self.answer(200, FIXTURE)
         if current == "down":
             return self.answer(500, b'{"error":"mock disabled"}')
         return self.answer(200, FIXTURE)
@@ -85,4 +104,22 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-Server(("127.0.0.1", PORT), Handler).serve_forever()
+def new_server():
+    server = Server(("127.0.0.1", PORT), Handler)
+    # handle_request() must return often enough to observe a mode switch.
+    server.timeout = 0.2
+
+    return server
+
+
+server = new_server()
+while True:
+    if mode() == "refuse":
+        # Closing the listening socket makes every connection attempt fail
+        # with ECONNREFUSED, which is what a leaf that went away looks like.
+        server.server_close()
+        while mode() == "refuse":
+            time.sleep(0.05)
+        server = new_server()
+        continue
+    server.handle_request()
