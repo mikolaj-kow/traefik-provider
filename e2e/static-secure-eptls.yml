@@ -1,0 +1,28 @@
+api:
+  insecure: true
+  dashboard: false
+entryPoints:
+  traefik: {address: ":8080"}
+  web: {address: ":5180"}
+  # S6b EP-TLS mode: TLS terminates on the entry point itself, so a -secure
+  # router without a tls block inherits this configuration and the default
+  # certificate store below (dynamic.yml rendered at runtime).
+  websecure:
+    address: ":5181"
+    http:
+      tls: {}
+log:
+  level: DEBUG
+experimental:
+  localPlugins:
+    traefik-provider: {moduleName: github.com/mikolaj-kow/traefik-provider}
+providers:
+  file: {filename: __TP_DYNAMIC__}
+  plugin:
+    traefik-provider:
+      pollInterval: "1s"
+      connTimeout: "5s"
+      maxResponseBytes: 65536
+      secureEntryPoints: ["websecure"]
+      endpoints:
+        - {host: 127.0.0.1, apiPort: 18080, webPort: 18080}

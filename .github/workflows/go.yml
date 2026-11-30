@@ -265,8 +265,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$TP_E2E_LOG_DIR"
-          for scenario in baseline enforce warn tls-auth badpin noauth insecure panic stale secure middleware \
-            flapping malformed-json truncated-json slow-endpoint all-down all-down-ttl warn-dedupe pin-rotate; do
+          for scenario in baseline enforce warn tls-auth badpin noauth insecure panic stale secure secure-eptls \
+            mtls mtls-no-cert tls-conflict middleware flapping malformed-json truncated-json slow-endpoint \
+            all-down all-down-ttl warn-dedupe pin-rotate; do
             echo "===== security scenario: $scenario ====="
             TRAEFIK_BIN="$RUNNER_TEMP/traefik" bash e2e/run.sh "$scenario"
           done

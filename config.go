@@ -164,7 +164,7 @@ func (c *Config) validate() error {
 		return err
 	}
 
-	if err := internal.ValidateSecureEntryPoints(c.SecureEntryPoints, c.TLSResolver); err != nil {
+	if err := internal.ValidateSecureEntryPoints(c.SecureEntryPoints); err != nil {
 		return err
 	}
 

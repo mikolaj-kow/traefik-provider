@@ -1,0 +1,25 @@
+api:
+  insecure: true
+  dashboard: false
+entryPoints:
+  traefik: {address: ":8080"}
+  web: {address: ":5180"}
+log:
+  level: DEBUG
+experimental:
+  localPlugins:
+    traefik-provider: {moduleName: github.com/mikolaj-kow/traefik-provider}
+providers:
+  file: {filename: __E2E_DIR__/dynamic.yml, watch: true}
+  plugin:
+    traefik-provider:
+      pollInterval: "1s"
+      connTimeout: "5s"
+      maxResponseBytes: 65536
+      # S6b: two trust anchors at once — a startup error since the pin would
+      # silently replace the CA chain check.
+      tls:
+        pinSha256: "__TP_PIN__"
+        caFile: __TP_CA__
+      endpoints:
+        - {host: 127.0.0.1, apiPort: 18082, webPort: 18082}

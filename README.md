@@ -120,10 +120,10 @@ supported by this branch.
 | `maxRedirects` | int | `2` | Same-origin redirects; explicit `0` disables them (maximum `10`) |
 | `passthroughMiddlewares` | list | safe built-in allowlist | Middleware types copied from the leaf; unknown type or duplicate is a startup error |
 | `policy` | object | `off` | Publication policy: `mode`, `allowedHosts`, `allowedHostRegexp`, `allowedEntryPoints`, `requireHost`, `maxPriority`, `maxRouters` (500) |
-| `tls` | object | none | Leaf identity: `pinSha256`, `ca`/`caFile`, `serverName`, `cert`/`key` (+ `File`/`Env`), `insecureSkipVerify` (alias `ignoreInsecure`) |
+| `tls` | object | none | Leaf identity: `ca`/`caFile` (chain verification) **or** `pinSha256` (leaf pin) — configuring both is a startup error, one trust anchor per endpoint; `serverName`, client certificate for mTLS (`cert`/`key` + `File`/`Env`), `insecureSkipVerify` (alias `ignoreInsecure`, WARN at startup) |
 | `auth` | object | none | Request authentication: `basic`, `bearer`, `header` (each with an `...Env` variant for secrets) |
-| `tlsResolver` | string | none | Cert resolver used by routers created for `secureEntryPoints` |
-| `secureEntryPoints` | list | `[]` | Entry points that get an additional TLS-terminating `-secure` router |
+| `tlsResolver` | string | none | Cert resolver carried by the `-secure` routers (ACME etc.). Without it, `-secure` routers created for `secureEntryPoints` inherit the TLS of their entry point instead |
+| `secureEntryPoints` | list | `[]` | Entry points that get an additional TLS-terminating `-secure` router; works with a `tlsResolver` (explicit resolver) or without one (entry-point TLS: EP-level `http.tls` + default certificate store, e.g. a private CA or wildcard — no ACME) |
 | `staleTimeout` | string | `""` (disabled) | How long to keep the last accepted snapshot after an endpoint disappears; expiry withdraws routers explicitly (maximum `24h`) |
 | `endpoints` | list | none | Up to 64 remote Traefik endpoints; `policy`, `tls` and `auth` may be overridden per endpoint |
 
@@ -146,7 +146,9 @@ providers:
         maxPriority: 100
         maxRouters: 500
       tls:
-        pinSha256: "<64 hex chars>"  # pin OR caFile+serverName, never both
+        # One trust anchor per endpoint: pinSha256 or ca/caFile, never both
+        # (the mixture is a startup error since v0.5.1-S6b).
+        pinSha256: "<64 hex chars>"
       auth:
         header:
           name: X-Provider-Token
@@ -174,8 +176,9 @@ Each endpoint in `endpoints` should include:
   apiPort: 8080
   webPort: 80
   # HTTPS with a self-signed leaf: pin the leaf certificate (preferred),
-  # or use caFile + serverName. Do not rely on ignoreInsecure in production:
-  # it disables verification and emits a WARN at startup.
+  # or use caFile + serverName — never both, that is a startup error.
+  # Do not rely on ignoreInsecure in production: it disables verification
+  # and emits a WARN at startup.
   tls:
     pinSha256: "<64 hex chars>"
   auth:
@@ -191,6 +194,31 @@ Each endpoint in `endpoints` should include:
 * `webPort`: Port used for service routing
 * `tls.ignoreInsecure`: legacy alias of `tls.insecureSkipVerify` — verification
   off, no response integrity; use `pinSha256` or `caFile` instead
+
+### TLS to the leaf (`tls`) and `auth`
+
+The `tls` block (global or per endpoint) defines how the plugin verifies and
+talks to the leaf API. **One trust anchor per endpoint**: configure a chain
+anchor (`ca` or `caFile` with optional `serverName`) **or** a leaf
+`pinSha256` — the pin replaces chain verification internally, so the mixture
+of both is rejected at startup with `pinSha256 and ca/caFile are mutually
+exclusive` instead of silently demoting the CA.
+
+For mutual TLS the same block carries the client identity: `certFile`/`keyFile`
+(or `cert`/`key` inline, or `certEnv`/`keyEnv`) plus `caFile`/`serverName` for
+the server side. A leaf that requires a client certificate and does not get
+one rejects the handshake (`remote error: tls: certificate required`); the
+plugin logs the failure, stays in fail-safe and keeps polling. The committed
+E2E scenarios `mtls` and `mtls-no-cert` prove both paths under a real Traefik.
+
+`secureEntryPoints` does not require a cert resolver: with `tlsResolver` set,
+each `-secure` router carries `tls.certResolver` (ACME or any other resolver);
+with no (or an empty) `tlsResolver`, the `-secure` router is published with no
+`tls` block at all and inherits the TLS of its entry point — the entry point
+`http.tls` configuration plus the default certificate store — which is how it
+runs on a private CA or wildcard certificate without ACME. Without
+`secureEntryPoints`, a resolver still creates `-secure` twins on every entry
+point of the source router, and no resolver means no twins: both unchanged.
 
 Ports must be in `1..65535`; IPv6 literals (for example `::1`) are supported.
 Startup probes are diagnostic only: a `4xx` on `webPort` is normal, a `5xx` is
@@ -217,7 +245,9 @@ publication policy and S3 `tls`/`auth` blocks add in-protocol controls on top of
 The `security-e2e` CI job runs the committed harness in [`e2e/`](e2e/README.md)
 against a real Traefik v3.8.0 / Yaegi v2 binary: baseline, enforced and warned
 policy, bad TLS pin, missing auth, insecure TLS, panic recovery, stale
-withdrawal and secure entry points, plus a short fuzz run of the S2 rule lexer.
+withdrawal, secure entry points (resolver mode and entry-point TLS mode),
+mutual TLS with and without a client certificate, the pin+CA startup error,
+plus a short fuzz run of the S2 rule lexer.
 
 ## Breaking changes
 

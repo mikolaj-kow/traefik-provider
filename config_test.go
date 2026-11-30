@@ -545,15 +545,18 @@ func TestConfig_s4OptionValidation(t *testing.T) {
 	cfg.SecureEntryPoints = []string{"web secure"}
 	require.ErrorContains(t, cfg.validate(), "invalid secureEntryPoints entry")
 
+	// S6b: the negative control for the resolver requirement is gone — an
+	// absent or empty tlsResolver now selects entry-point TLS inheritance
+	// for the -secure twin instead of a startup error.
 	cfg = base()
 	cfg.SecureEntryPoints = []string{"websecure"}
-	require.ErrorContains(t, cfg.validate(), "secureEntryPoints requires a non-empty tlsResolver")
+	require.NoError(t, cfg.validate())
 
 	emptyResolver := ""
 	cfg = base()
 	cfg.SecureEntryPoints = []string{"websecure"}
 	cfg.TLSResolver = &emptyResolver
-	require.ErrorContains(t, cfg.validate(), "secureEntryPoints requires a non-empty tlsResolver")
+	require.NoError(t, cfg.validate())
 
 	resolver := "s4resolver"
 	cfg = base()

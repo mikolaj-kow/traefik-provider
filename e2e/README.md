@@ -38,6 +38,10 @@ Scenarios (one process pair each, ports 8080/5180/5181/18080/18082):
 | `panic` | `TP_S4_PANIC_PROBE=1` → panic logged, next tick publishes routers |
 | `stale` | Leaf goes down → stale status line, TTL expiry, routers withdrawn |
 | `secure` | `secureEntryPoints` → `-secure` router with the configured certResolver |
+| `secure-eptls` | `secureEntryPoints` without `tlsResolver` → `-secure` router with **no** `tls` block, TLS inherited from the entry point (EP-level `http.tls` + private-CA wildcard in the default certificate store), verified with `openssl s_client` and a real HTTPS request |
+| `mtls` | Leaf requires a client certificate (mTLS): plugin presents `certFile`/`keyFile` + `caFile`/`serverName` → handshake succeeds, poll OK, leaf logs `client_cert_present=True` |
+| `mtls-no-cert` | Same leaf without a client certificate → handshake refused, readable `remote error: tls:` logged, fail-safe (nothing published, no panic, Traefik stays up) |
+| `tls-conflict` | `pinSha256` + `caFile` together → startup error (one trust anchor per endpoint) |
 | `middleware` | Leaf `ipAllowList@file` is copied under the endpoint-suffixed name, router reference rewritten and `sourceRange` preserved; `forwardAuth` stays out; the leaf-local `api-rawdata` router (`api@internal`) is skipped silently — never published, never warned |
 | `flapping` | Two down/up cycles with the listener closed (ECONNREFUSED): fail-safe holds lastGood throughout each outage, recovery within two polls, no panic |
 | `malformed-json` | HTTP 200 with undecodable body → decode failure, lastGood held, recovery on healthy response |

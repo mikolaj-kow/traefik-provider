@@ -3,8 +3,9 @@
 #
 # Usage: TRAEFIK_BIN=/path/to/traefik bash e2e/run.sh <scenario>
 # Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale
-# secure middleware flapping malformed-json truncated-json slow-endpoint
-# all-down all-down-ttl warn-dedupe pin-rotate
+# secure secure-eptls mtls mtls-no-cert tls-conflict middleware flapping
+# malformed-json truncated-json slow-endpoint all-down all-down-ttl warn-dedupe
+# pin-rotate
 #
 # Everything generated at runtime lives in a temporary directory: no logs,
 # PIDs, keys or plugin copies are written into the repository.
@@ -60,6 +61,11 @@ fail() {
 render_static() {
   sed -e "s|__E2E_DIR__|$E2E_DIR|g" \
       -e "s|__TP_PIN__|${TP_PIN:-0000000000000000000000000000000000000000000000000000000000000000}|g" \
+      -e "s|__TP_CA__|${TP_CA:-/nonexistent}|g" \
+      -e "s|__TP_CLIENT_CERT__|${TP_CLIENT_CERT:-/nonexistent}|g" \
+      -e "s|__TP_CLIENT_KEY__|${TP_CLIENT_KEY:-/nonexistent}|g" \
+      -e "s|__TP_SERVER_NAME__|${TP_SERVER_NAME:-leaf.local}|g" \
+      -e "s|__TP_DYNAMIC__|${TP_DYNAMIC:-$E2E_DIR/dynamic.yml}|g" \
       "$E2E_DIR/static-$1.yml" > "$WORK/static.yml"
 }
 
@@ -72,6 +78,76 @@ gen_certs() {
       > /dev/null 2>&1
   done
   TP_PIN="$(openssl x509 -in "$WORK/cert-a.pem" -outform DER | sha256sum | cut -d' ' -f1)"
+}
+
+# S6b: a private CA with a CA-signed server leaf (DNS identity) and a client
+# certificate for the plugin. Everything is generated into the temporary WORK
+# directory and never committed.
+gen_mtls() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/mtls-ca-key.pem" -out "$WORK/mtls-ca.pem" \
+    -subj "/CN=S6b E2E CA" -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign" > /dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK/mtls-server-key.pem" -out "$WORK/mtls-server.csr" \
+    -subj "/CN=leaf.local" > /dev/null 2>&1
+  openssl x509 -req -in "$WORK/mtls-server.csr" \
+    -CA "$WORK/mtls-ca.pem" -CAkey "$WORK/mtls-ca-key.pem" \
+    -out "$WORK/mtls-server-cert.pem" -days 1 \
+    -extfile <(printf '%s\n' \
+      "subjectAltName=DNS:leaf.local,IP:127.0.0.1" \
+      "extendedKeyUsage=serverAuth") > /dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK/mtls-client-key.pem" -out "$WORK/mtls-client.csr" \
+    -subj "/CN=traefik-provider" > /dev/null 2>&1
+  openssl x509 -req -in "$WORK/mtls-client.csr" \
+    -CA "$WORK/mtls-ca.pem" -CAkey "$WORK/mtls-ca-key.pem" \
+    -out "$WORK/mtls-client-cert.pem" -days 1 \
+    -extfile <(printf '%s\n' "extendedKeyUsage=clientAuth") > /dev/null 2>&1
+
+  TP_CA="$WORK/mtls-ca.pem"
+  TP_CLIENT_CERT="$WORK/mtls-client-cert.pem"
+  TP_CLIENT_KEY="$WORK/mtls-client-key.pem"
+  TP_SERVER_NAME="leaf.local"
+  export TP_CA TP_CLIENT_CERT TP_CLIENT_KEY TP_SERVER_NAME
+}
+
+# S6b EP-TLS: a private CA and a wildcard leaf that the hub serves from its
+# default certificate store. The leaf never sees ACME.
+gen_eptls_certs() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/eptls-ca-key.pem" -out "$WORK/eptls-ca.pem" \
+    -subj "/CN=S6b E2E CA" -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign" > /dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK/eptls-leaf-key.pem" -out "$WORK/eptls-leaf.csr" \
+    -subj "/CN=*.example.com" > /dev/null 2>&1
+  openssl x509 -req -in "$WORK/eptls-leaf.csr" \
+    -CA "$WORK/eptls-ca.pem" -CAkey "$WORK/eptls-ca-key.pem" \
+    -out "$WORK/eptls-leaf-cert.pem" -days 1 \
+    -extfile <(printf '%s\n' "subjectAltName=DNS:*.example.com,DNS:example.com") \
+    > /dev/null 2>&1
+
+  cat > "$WORK/dynamic.yml" <<EOF
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: $WORK/eptls-leaf-cert.pem
+        keyFile: $WORK/eptls-leaf-key.pem
+EOF
+
+  TP_CA="$WORK/eptls-ca.pem"
+  export TP_CA
+}
+
+start_mtls_mock() {
+  printf 'a\n' > "$WORK/tls-cert-mode"
+  TP_TLS_CERT="$WORK/mtls-server-cert.pem" TP_TLS_KEY="$WORK/mtls-server-key.pem" \
+  TP_TLS_CLIENT_CA="$WORK/mtls-ca.pem" \
+  TP_TLS_MODE_FILE="$WORK/tls-cert-mode" TP_TLS_PORT=18082 \
+    python3 "$E2E_DIR/tls_mock.py" > "$WORK/tls-mock.log" 2>&1 &
+  MOCK_PID=$!
 }
 
 start_plain_mock() {
@@ -252,6 +328,34 @@ router_present_for() {
   done
 }
 
+# S6b EP-TLS: the hub must terminate TLS on websecure with the default-store
+# certificate and verify against the private CA (no ACME involved). Also
+# proves a real HTTPS round trip through the -secure router's entry point.
+verify_eptls_tls() {
+  local i verify subject code
+  for i in $(seq 1 80); do
+    verify="$(echo | openssl s_client -connect 127.0.0.1:5181 \
+      -servername secure.example.com -CAfile "$TP_CA" 2>/dev/null \
+      | grep -E 'Verify return code' || true)"
+    [[ "$verify" == *"0 (ok)"* ]] && break
+    sleep 0.25
+  done
+  [[ "$verify" == *"0 (ok)"* ]] ||
+    fail "websecure TLS did not verify against the private CA: ${verify:-no handshake}"
+
+  subject="$(echo | openssl s_client -connect 127.0.0.1:5181 \
+    -servername secure.example.com -CAfile "$TP_CA" 2>/dev/null \
+    | openssl x509 -noout -subject 2>/dev/null || true)"
+  grep -q 'example.com' <<<"$subject" ||
+    fail "default-store certificate has an unexpected subject: ${subject:-none}"
+
+  code="$(curl -s -o /dev/null -w '%{http_code}' --cacert "$TP_CA" \
+    --resolve secure.example.com:5181:127.0.0.1 \
+    "https://secure.example.com:5181/" || true)"
+  [[ -n "$code" && "$code" != "000" ]] ||
+    fail "no HTTP answer over the TLS entry point (code: ${code:-none})"
+}
+
 prepare_plugin_root
 
 case "$SCENARIO" in
@@ -354,6 +458,73 @@ case "$SCENARIO" in
       "$WORK/api.json" > /dev/null || fail "TLS variant has no certResolver"
     jq -e '[.routers | keys[] | select(contains("plain-") and endswith("-secure@plugin-traefik-provider"))] | length == 0' \
       "$WORK/api.json" > /dev/null || fail "plain router got a TLS variant"
+    ;;
+  secure-eptls)
+    # S6b: secureEntryPoints WITHOUT tlsResolver. The -secure twin must be
+    # published with no tls block of its own and terminate TLS on the
+    # entry point configuration (EP-level http.tls plus the wildcard
+    # default-store certificate from a private CA, no ACME).
+    gen_eptls_certs
+    TP_DYNAMIC="$WORK/dynamic.yml" render_static secure-eptls
+    start_plain_mock s4-secure
+    start_traefik
+    wait_api
+    wait_router 'secure-127_0_0_1__18080-secure'
+    # Traefik reflects the inherited entrypoint TLS as an empty "tls: {}";
+    # what must be absent is any router-level TLS source (resolver/options).
+    jq -e '.routers["secure-127_0_0_1__18080-secure@plugin-traefik-provider"].tls | has("certResolver") or has("options") or has("domains") | not' \
+      "$WORK/api.json" > /dev/null || fail "-secure twin must not carry a router-level TLS block"
+    jq -e '.routers["secure-127_0_0_1__18080-secure@plugin-traefik-provider"].entryPoints == ["websecure"]' \
+      "$WORK/api.json" > /dev/null || fail "-secure twin is not on the configured entry point"
+    jq -e --arg m 'http2https-127_0_0_1__18080@plugin-traefik-provider' \
+      '.middlewares[$m].redirectScheme.permanent == true' \
+      "$WORK/api.json" > /dev/null || fail "redirect middleware is missing or not permanent"
+    verify_eptls_tls
+    ;;
+  mtls)
+    # S3/S6b spike, positive case: the leaf requires a client certificate
+    # signed by its CA. The plugin presents certFile/keyFile, the poll
+    # succeeds and the configuration is published.
+    gen_mtls
+    render_static mtls
+    start_mtls_mock
+    start_traefik
+    wait_api
+    wait_router 'whoami-127_0_0_1__18082'
+    wait_log 'poll: endpoints 1/1 reached'
+    grep -qF 'client_cert_present=True' "$WORK/tls-mock.log" 2>/dev/null ||
+      fail "client certificate was not presented to the leaf"
+    grep -qF 'token_present=True' "$WORK/tls-mock.log" 2>/dev/null ||
+      fail "auth header not sent"
+    audit_secret_material
+    audit_no_panic
+    ;;
+  mtls-no-cert)
+    # Negative case: the same leaf, but the plugin has no client
+    # certificate. The handshake must be refused by the leaf, the plugin
+    # must enter fail-safe without crashing and log a readable error.
+    gen_mtls
+    render_static mtls-unsigned
+    start_mtls_mock
+    start_traefik
+    wait_api
+    wait_log 'remote error: tls:'
+    wait_no_router 'whoami-127_0_0_1__18082'
+    wait_log 'poll: endpoints 0/1 reached'
+    api_ready || fail "Traefik API stopped serving after a failed handshake"
+    grep -qF 'client_cert_present=True' "$WORK/tls-mock.log" 2>/dev/null &&
+      fail "leaf accepted a request without a client certificate"
+    audit_secret_material
+    audit_no_panic
+    ;;
+  tls-conflict)
+    # S6b: pinSha256 together with caFile is a startup error — one trust
+    # anchor per endpoint. The provider must not start and must say why.
+    gen_mtls
+    render_static tls-conflict
+    start_mtls_mock
+    start_traefik
+    wait_log 'mutually exclusive'
     ;;
   middleware)
     render_static baseline

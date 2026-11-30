@@ -218,12 +218,21 @@ func ValidateEndpoint(host string, port int) (string, error) {
 // ValidateSecureEntryPoints checks the optional list of TLS entry points. An
 // empty list keeps the previous behaviour: a -secure router on every entry
 // point the source router uses (and, for source routers without entry points,
-// on all of them). A non-empty list needs a resolver: otherwise the plugin
-// would silently skip every -secure router and leave plain HTTP on the
-// requested entry point. The resolver must be non-empty: an empty string
-// produces a -secure router with tls.certResolver: "" and the same silent
-// failure.
-func ValidateSecureEntryPoints(points []string, resolver *string) error {
+// on all of them), only when a resolver is configured.
+//
+// A non-empty list works in two TLS modes (S6b):
+//
+//   - with a non-empty tlsResolver, the -secure twin carries
+//     tls.certResolver (ACME or any other cert resolver), as before;
+//   - with no (or an empty) tlsResolver, the -secure twin carries no tls
+//     block at all, so it inherits the TLS of the entry point itself
+//     (entryPoint-level http.tls plus the default certificate store). This
+//     lets a -secure router terminate on a private CA or wildcard
+//     certificate without ACME.
+//
+// The names must still be valid entry point names: an invalid one would
+// silently produce a -secure router on no entry point at all.
+func ValidateSecureEntryPoints(points []string) error {
 	const pattern = `^[A-Za-z0-9_-]+$`
 
 	valid := regexp.MustCompile(pattern)
@@ -231,10 +240,6 @@ func ValidateSecureEntryPoints(points []string, resolver *string) error {
 		if !valid.MatchString(point) {
 			return fmt.Errorf("invalid secureEntryPoints entry %q", point)
 		}
-	}
-
-	if len(points) > 0 && (resolver == nil || *resolver == "") {
-		return errors.New("secureEntryPoints requires a non-empty tlsResolver")
 	}
 
 	return nil
@@ -275,7 +280,7 @@ func (c *Config) Validate() error {
 		return err
 	}
 
-	if err := ValidateSecureEntryPoints(c.SecureEntryPoints, c.TLSResolver); err != nil {
+	if err := ValidateSecureEntryPoints(c.SecureEntryPoints); err != nil {
 		return err
 	}
 	if c.StaleTimeout < 0 || c.StaleTimeout > MaxStaleTimeout {

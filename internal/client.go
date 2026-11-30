@@ -761,9 +761,29 @@ func (c *Client) copyRouter(
 	output.HTTP.Routers[name] = router
 	output.HTTP.Services[name] = c.buildService(service)
 
+	c.addSecureTwin(output, item, router, name, redirectName, passed)
+}
+
+// addSecureTwin appends the http2https redirect to the plain router and
+// publishes its TLS-terminating twin, if any. The twin runs in one of two
+// TLS modes (S6b): with a configured resolver it carries tls.certResolver;
+// with secureEntryPoints but no (or an empty) resolver it leaves tls unset
+// so it inherits the TLS of its entry point (entryPoint-level http.tls plus
+// the default certificate store, no ACME). Without secureEntryPoints a
+// missing resolver means no twin at all, as before.
+func (c *Client) addSecureTwin(
+	output *dynamic.Configuration,
+	item, router *dynamic.Router,
+	name, redirectName string,
+	passed []string,
+) {
 	securePoints := filterSecureEntryPoints(item.EntryPoints, c.secureEntryPoints)
 	secureAllowed := len(c.secureEntryPoints) == 0 || len(securePoints) > 0
-	if c.resolver == nil || !secureAllowed {
+	// An empty tlsResolver is treated exactly like an absent one, so
+	// tlsResolver: "" can no longer produce a -secure twin with a broken
+	// empty certResolver name.
+	hasResolver := c.resolver != nil && *c.resolver != ""
+	if !secureAllowed || (!hasResolver && len(c.secureEntryPoints) == 0) {
 		return
 	}
 
@@ -772,7 +792,9 @@ func (c *Client) copyRouter(
 		Service:  name,
 		Rule:     item.Rule,
 		Priority: item.Priority,
-		TLS:      &dynamic.RouterTLSConfig{CertResolver: *c.resolver},
+	}
+	if hasResolver {
+		secure.TLS = &dynamic.RouterTLSConfig{CertResolver: *c.resolver}
 	}
 	if len(c.secureEntryPoints) > 0 {
 		secure.EntryPoints = securePoints

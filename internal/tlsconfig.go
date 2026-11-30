@@ -13,7 +13,15 @@ import (
 	"regexp"
 )
 
-var ErrPinMismatch = errors.New("certificate pin mismatch")
+var (
+	ErrPinMismatch = errors.New("certificate pin mismatch")
+
+	// errOneTrustAnchor is the S6b startup rule: a sha256 pin replaces the
+	// CA chain check, so the two must never be configured together.
+	errOneTrustAnchor = errors.New(
+		"tls: pinSha256 and ca/caFile are mutually exclusive: configure exactly one trust anchor",
+	)
+)
 
 // TLS configures the identity of a leaf. ignoreInsecure stays as a legacy
 // alias of insecureSkipVerify. Secrets can come from files or the environment;
@@ -54,6 +62,14 @@ func ValidateTLS(t *TLS) error {
 		if err != nil || !matched {
 			return errors.New("tls: pinSha256 must be 64 hexadecimal characters")
 		}
+	}
+
+	// One trust anchor per endpoint: the pin replaces the CA chain check
+	// (it even sets InsecureSkipVerify internally), so combining them would
+	// silently demote the configured CA to a no-op. That ambiguity is a
+	// startup error instead.
+	if t.PinSha256 != "" && (t.CA != "" || t.CAFile != "") {
+		return errOneTrustAnchor
 	}
 
 	if t.CA != "" && t.CAFile != "" {
@@ -119,6 +135,15 @@ func buildTLSConfig(t *TLS) (*tls.Config, error) {
 	cfg.InsecureSkipVerify = t.insecure() // #nosec G402 -- pin or explicit operator opt-in
 	cfg.ServerName = t.ServerName
 
+	// One trust anchor per endpoint: with a CA configured the pin would
+	// silently replace chain verification further down, so refuse the
+	// mixture before any file is read. ValidateTLS reports the same
+	// conflict for operator configuration; this guard protects direct
+	// callers.
+	if t.PinSha256 != "" && (t.CA != "" || t.CAFile != "") {
+		return nil, errOneTrustAnchor
+	}
+
 	caPEM := t.CA
 	if t.CAFile != "" {
 		var err error
@@ -151,20 +176,27 @@ func buildTLSConfig(t *TLS) (*tls.Config, error) {
 	}
 
 	if t.PinSha256 != "" {
-		expected, _ := hex.DecodeString(t.PinSha256)
-		cfg.InsecureSkipVerify = true // the pin replaces chain verification
-		cfg.VerifyConnection = func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				return ErrPinMismatch
-			}
-			sum := sha256.Sum256(state.PeerCertificates[0].Raw)
-			if !hmac.Equal(sum[:], expected) {
-				return ErrPinMismatch
-			}
-
-			return nil
-		}
+		applyPin(cfg, t.PinSha256)
 	}
 
 	return cfg, nil
+}
+
+// applyPin makes the sha256 pin of the leaf certificate the only trust
+// check: it replaces chain verification entirely, which is why a pin
+// combined with a CA is refused before this point.
+func applyPin(cfg *tls.Config, pin string) {
+	expected, _ := hex.DecodeString(pin)
+	cfg.InsecureSkipVerify = true // the pin replaces chain verification
+	cfg.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return ErrPinMismatch
+		}
+		sum := sha256.Sum256(state.PeerCertificates[0].Raw)
+		if !hmac.Equal(sum[:], expected) {
+			return ErrPinMismatch
+		}
+
+		return nil
+	}
 }

@@ -105,6 +105,16 @@ func TestValidateTLS(t *testing.T) {
 			want: "ca and caFile are mutually exclusive",
 		},
 		{
+			name: "pin with ca",
+			tls:  &TLS{PinSha256: pin, CA: "x"},
+			want: "pinSha256 and ca/caFile are mutually exclusive",
+		},
+		{
+			name: "pin with caFile",
+			tls:  &TLS{PinSha256: pin, CAFile: "file"},
+			want: "configure exactly one trust anchor",
+		},
+		{
 			name: "cert without key",
 			tls:  &TLS{Cert: "x"},
 			want: "cert and key must be configured together",
@@ -401,4 +411,20 @@ func TestBuildTLSConfig_invalidPEM(t *testing.T) {
 
 	_, err = buildTLSConfig(&TLS{Cert: "not a PEM certificate", Key: "also not a PEM key"})
 	require.ErrorContains(t, err, "invalid client certificate or key")
+}
+
+// TestBuildTLSConfig_pinAndCaRefused pins down the S6b rule: the pin would
+// silently replace chain verification when a CA is configured as well, so the
+// mixture must fail before any file is read instead of guessing.
+func TestBuildTLSConfig_pinAndCaRefused(t *testing.T) {
+	pin := strings.Repeat("ab", 32)
+
+	cfg, err := buildTLSConfig(&TLS{PinSha256: pin, CA: "anything"})
+	require.Error(t, err)
+	require.Nil(t, cfg)
+	require.ErrorContains(t, err, "mutually exclusive")
+
+	_, err = buildTLSConfig(&TLS{PinSha256: pin, CAFile: "/etc/hosts"})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "mutually exclusive")
 }

@@ -373,6 +373,57 @@ func TestProvider_secureEntryPoints(t *testing.T) {
 	require.NoError(t, p.Stop())
 }
 
+// TestProvider_secureEntryPointsWithoutTLSResolver covers the S6b EP-TLS
+// mode end to end at provider level: secureEntryPoints without tlsResolver
+// publishes the -secure twin with no tls block, so TLS comes from the
+// entry point itself, while the plain router keeps the redirect middleware.
+func TestProvider_secureEntryPointsWithoutTLSResolver(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		writeBody(w, s4SecureRawData())
+	}))
+	t.Cleanup(srv.Close)
+
+	addr := srv.Listener.Addr().(*net.TCPAddr)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	cfg := Config{
+		ConnTimeout:       "500ms",
+		PollInterval:      "1s",
+		SecureEntryPoints: []string{"websecure"},
+		Endpoints: []Endpoint{{
+			Host: addr.IP.String(), API: addr.Port, WEB: addr.Port,
+		}},
+	}
+
+	p, err := New(ctx, &cfg, "secure-eptls")
+	require.NoError(t, err)
+	require.NoError(t, p.Init())
+
+	out := make(chan json.Marshaler, 20)
+	require.NoError(t, p.Provide(out))
+
+	select {
+	case <-ctx.Done():
+		t.Fatal("provider published no configuration")
+	case value := <-out:
+		routers := payloadRouters(t, value)
+		plain := internal.PrepareName("plain", addr.String())
+		secure := internal.PrepareName("secure", addr.String())
+
+		require.Contains(t, routers, plain)
+		require.Contains(t, routers, secure+"-secure")
+		require.Nil(t, routers[secure+"-secure"].TLS, "twin must inherit entry point TLS")
+		require.Equal(t, []string{"websecure"}, routers[secure+"-secure"].EntryPoints)
+		require.Contains(t, routers[secure].Middlewares,
+			internal.PrepareName("http2https", addr.String()))
+	}
+
+	require.NoError(t, p.Stop())
+}
+
 func s4SecureRawData() string {
 	return fmt.Sprintf(`{
       "routers": {
