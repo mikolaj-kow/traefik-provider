@@ -1,0 +1,80 @@
+{
+  "routers": {
+    "bao-chain@file": {
+      "entryPoints": ["web"],
+      "middlewares": ["mw-chain@file"],
+      "service": "bao-chain@file",
+      "rule": "Host(`bao-chain.example.com`)",
+      "status": "enabled",
+      "using": ["web"]
+    },
+    "bao-collide@file": {
+      "entryPoints": ["web"],
+      "middlewares": ["chain@file", "chain@docker"],
+      "service": "bao-collide@file",
+      "rule": "Host(`bao-collide.example.com`)",
+      "status": "enabled",
+      "using": ["web"]
+    },
+    "bao-direct@file": {
+      "entryPoints": ["web"],
+      "middlewares": ["allow@file"],
+      "service": "bao-direct@file",
+      "rule": "Host(`bao-direct.example.com`)",
+      "status": "enabled",
+      "using": ["web"]
+    }
+  },
+  "middlewares": {
+    "mw-chain@file": {
+      "chain": {"middlewares": ["mw-ip@file", "mw-inner@file"]},
+      "status": "enabled",
+      "usedBy": ["bao-chain@file"]
+    },
+    "mw-ip@file": {
+      "ipAllowList": {"sourceRange": ["10.0.0.0/8"]},
+      "status": "enabled",
+      "usedBy": ["mw-chain@file"]
+    },
+    "mw-inner@file": {
+      "chain": {"middlewares": ["mw-headers@file"]},
+      "status": "enabled",
+      "usedBy": ["mw-chain@file"]
+    },
+    "mw-headers@file": {
+      "headers": {"customRequestHeaders": {"X-Chain-Proof": "nested"}},
+      "status": "enabled",
+      "usedBy": ["mw-inner@file"]
+    },
+    "chain@file": {
+      "chain": {"middlewares": ["allow@docker"]},
+      "status": "enabled",
+      "usedBy": ["bao-collide@file"]
+    },
+    "chain@docker": {
+      "chain": {"middlewares": ["compress@docker"]},
+      "status": "enabled",
+      "usedBy": ["bao-collide@file"]
+    },
+    "allow@file": {
+      "ipAllowList": {"sourceRange": ["10.99.0.0/16"]},
+      "status": "enabled",
+      "usedBy": ["bao-direct@file"]
+    },
+    "allow@docker": {
+      "ipAllowList": {"sourceRange": ["192.168.99.0/24"]},
+      "status": "enabled",
+      "usedBy": ["chain@file"]
+    },
+    "compress@docker": {
+      "compress": {},
+      "status": "enabled",
+      "usedBy": ["chain@docker"]
+    }
+  },
+  "services": {
+    "bao-chain@file": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]}},
+    "bao-collide@file": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]}},
+    "bao-direct@file": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]}}
+  }
+}

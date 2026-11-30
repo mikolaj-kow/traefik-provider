@@ -50,6 +50,7 @@ Traefik — on 18082):
 | `tls-leaf-sni-nocert` | Same leaf, plugin without a client certificate → handshake refused (`remote error: tls: certificate required`), fail-safe: `failed 1`, routers 0 published, no request ever reaches the leaf's routers, Traefik keeps serving |
 | `middleware` | Leaf `ipAllowList@file` is copied under the endpoint-suffixed name, router reference rewritten and `sourceRange` preserved; `forwardAuth` stays out; the leaf-local `api-rawdata` router (`api@internal`) is skipped silently — never published, never warned |
 | `mw-multifield` | A leaf middleware that sets **two** types, `{"retry":{},"forwardAuth":{"address":"http://evil.invalid/auth"}}` (A1): it used to pass the allow list as `retry` and publish the `forwardAuth` with it. Now it is skipped with a WARN naming both types, the router is published without it and the hub's rawdata contains no `forwardAuth` at all |
+| `mw-chain` | **Middleware chains under Yaegi v2** (N5/N1, round 4). Positive: `mw-chain@file = [ipAllowList + nested chain → headers]` is copied with remapped member references one level deep (`mw-chain → [mw-ip, mw-inner]`, `mw-inner → [mw-headers]`), the router references the endpoint-scoped chain and the poll stays 1/1. Negative (N1): `chain@file = [allow@docker]` loses the bare `chain` name to `chain@docker`; the loser's member must not take the published `allow` name — `bao-direct` keeps its directly referenced `allow@file` (`10.99.0.0/16`), exactly one `allow-*` definition is published and no `keeping "allow@docker"` WARN appears |
 | `flapping` | Two down/up cycles with the listener closed (ECONNREFUSED): fail-safe holds lastGood throughout each outage, recovery within two polls, no panic |
 | `malformed-json` | HTTP 200 with undecodable body → decode failure, lastGood held, recovery on healthy response |
 | `truncated-json` | Valid JSON prefix cut inside an object → `unexpected EOF`, lastGood held, recovery |
@@ -58,7 +59,7 @@ Traefik — on 18082):
 | `all-down-ttl` | `staleTimeout: 5s` → stale served until TTL, then an explicit empty config withdraws the routers; recovery when the endpoint returns |
 | `warn-dedupe` | Unsupported-service WARN logs once across a steady condition, re-arms after the condition disappears and returns |
 | `pin-rotate` | Leaf certificate rotates mid-run → pin mismatch, lastGood kept, zero PEM/key or token material in logs |
-| `maxrouters-off` | `maxRouters` (default 500) with **no policy block** (A3): a leaf with 501 routers is rejected with `snapshot rejected: 501 routers exceed maxRouters 500`, `failed 1`, routers 0 published, Traefik keeps serving — the limit used to be skipped whenever the mode was `off`. Negative control in the same run: 500 routers are published in full |
+| `maxrouters-off` | `maxRouters` (default 500) with **no policy block** (A3): a leaf with 501 routers is rejected with `snapshot rejected: 501 routers exceed maxRouters 500`, `failed 1`, routers 0 published, Traefik keeps serving — the limit used to be skipped whenever the mode was `off`. Negative control in the same run: 500 routers are published in full. Round 4 (N2/N3): the mock adds 10 `@internal` routers — they do **not** count against the limit (the rejection says 501, not 511, and the 500-router control is 510 map entries) — and the rejection WARN is deduped per endpoint: once on entering the rejected state, again only after a snapshot within the limit came back |
 
 Every scenario audits its own logs for Yaegi guardrail errors, leaked secrets
 (token sentinel / PEM markers) and provider stop errors. `audit.sh` repeats the
@@ -69,8 +70,9 @@ The plain mock (`mock.py`) reports every request it receives as
 prove where the auth credential arrived and where it did not (`tls-leaf` and
 `tls-leaf-sni` assert that the plain-HTTP `webPort` probe carries none).
 Its modes are additive: `middleware`, `mw-multifield` (fixture
-`rawdata-multifield.json`) and `maxrouters-<n>` (a leaf with `n` routers,
-generated on the fly; `maxrouters-off` uses 501 and 500).
+`rawdata-multifield.json`), `mw-chain` (fixture `rawdata-chain.json`) and
+`maxrouters-<n>` (a leaf with `n` routers plus the 10-router `@internal`
+baseline, generated on the fly; `maxrouters-off` uses 501 and 500).
 
 ## Traefik 3.8.0 facts the SNI leaf relies on
 

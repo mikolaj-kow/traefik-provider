@@ -174,17 +174,37 @@ Policy details:
   any filtering and holds in **every** mode, `off` included: it bounds what one
   leaf can push into the hub regardless of filtering. A snapshot above the
   limit is rejected as a whole — the endpoint counts as failed, nothing of it
-  is published and the fail-safe keeps the last good configuration.
+  is published and the fail-safe keeps the last good configuration. The
+  rejection WARN is deduped per endpoint: it logs once when the snapshot
+  enters the rejected state and again only after a snapshot within the limit
+  came back. Since v0.6.0 the count covers only routers the plugin would
+  process: routers whose name ends in `@internal` are skipped unconditionally
+  and do not count against the limit (an honest leaf carrying many of them
+  used to lose its whole snapshot 2 minutes after an upgrade), while routers
+  the policy filters still count — they cost processing.
 * `allowedEntryPoints`: a router without `entryPoints` is served by **every**
   entry point of the instance hosting it, so it cannot satisfy an allow list.
   As soon as `allowedEntryPoints` is set, such a router is rejected
-  (`enforce`) or kept with a WARN (`warn`).
+  (`enforce`) or kept with a WARN (`warn`). The check looks at the **source**
+  router's entry points: the `-secure` twins take their entry points from the
+  operator's `secureEntryPoints` list (intersected with the source entry
+  points) and are not themselves subject to `allowedEntryPoints`.
 * `maxPriority` is compared against the priority Traefik applies: the explicit
   `priority` when it is set, otherwise the length of the rule (the longer rule
-  wins).
+  wins). This is a heuristic for bounding one router's weight, not an
+  ordering guarantee: it says nothing about the relative order between this
+  provider's routers and other routers on the hub, and a hub-side router
+  without an explicit priority is not bound by it.
 * A published service carries exactly one server — the leaf's `webPort` —
   however many servers the source load balancer lists: they all map to that
   one URL, and N copies would only have built N identical upstreams.
+* A middleware **name collision is a loss, not a substitution** (since
+  v0.5.1-S6b): when two leaf definitions share a bare name, the smallest
+  source key wins and routers referencing the loser are published **without**
+  it — they are never handed the winner's definition (and a chain that loses
+  the bare-name competition lends no name to its members either). The leaf
+  keeps enforcing its own middlewares on its own entry points either way;
+  only what the hub publishes changes.
 
 ### Endpoint Object
 
@@ -304,8 +324,9 @@ withdrawal, secure entry points (resolver mode and entry-point TLS mode),
 mutual TLS with and without a client certificate, the pin+CA startup error,
 leaf TLS without and with SNI (the latter with plain and TLS routers side by
 side on one entry point and mTLS), a middleware definition that sets two
-types, `maxRouters` with the policy off, plus a short fuzz run of the S2 rule
-lexer.
+types, a middleware chain (nested, with a losing-chain name-collision
+negative), `maxRouters` with the policy off, plus a short fuzz run of the S2
+rule lexer.
 
 ## Breaking changes
 
@@ -315,6 +336,14 @@ middleware `bao-lan-allowlist@file` from `127.0.0.1:8080` is published as
 match. Configurations on the hub that referenced the old bare names must be
 updated. Passthrough is limited to the types in `passthroughMiddlewares`;
 unknown types and duplicates fail at startup instead of being silently copied.
+
+Since v0.6.0, `maxRouters` counts only the routers the plugin would actually
+process: routers whose bare name ends in `@internal` are skipped by the
+plugin anyway and no longer count against the limit, so an honest leaf that
+carries many `@internal` routers (api, dashboard, ping) keeps its snapshot
+after an upgrade instead of losing it 2 minutes in. Filtered
+(policy-rejected) routers still count. The snapshot-rejection WARN is deduped
+per endpoint: one line per rejected episode instead of one per poll.
 
 ## Use Case
 

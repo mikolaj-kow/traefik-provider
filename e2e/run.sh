@@ -4,7 +4,7 @@
 # Usage: TRAEFIK_BIN=/path/to/traefik bash e2e/run.sh <scenario>
 # Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale
 # secure secure-eptls mtls mtls-no-cert tls-conflict tls-leaf tls-leaf-badca
-# tls-leaf-sni tls-leaf-sni-nocert middleware mw-multifield flapping
+# tls-leaf-sni tls-leaf-sni-nocert middleware mw-multifield mw-chain flapping
 # malformed-json truncated-json slow-endpoint all-down all-down-ttl warn-dedupe
 # pin-rotate maxrouters-off
 #
@@ -1042,6 +1042,73 @@ case "$SCENARIO" in
     # The rejection names the real reason, not an allow-list miss.
     no_log 'not in passthroughMiddlewares'
     ;;
+  mw-chain)
+    # S6b round 4 (N5/N1): the first scenario that runs a middleware CHAIN
+    # under Yaegi v2 (chain recursion never had E2E coverage). Positive: a
+    # chain that nests another chain is copied with remapped member
+    # references and the poll stays healthy. Negative (N1): a chain that
+    # LOSES the bare-name competition must not lend its members a vote --
+    # chain@file references allow@docker but loses "chain" to chain@docker
+    # ("@docker" sorts before "@file"), and its member used to take the
+    # published "allow" name away from the allow@file that bao-direct
+    # references directly, leaving that router published without allowlist.
+    render_static mw-chain
+    start_plain_mock mw-chain
+    start_traefik
+    wait_api
+    wait_router 'bao-chain-127_0_0_1__18080'
+    wait_router 'bao-collide-127_0_0_1__18080'
+    wait_router 'bao-direct-127_0_0_1__18080'
+    wait_log 'poll: endpoints 1/1 reached'
+    wait_log 'middleware name collision: source keys "chain@docker" and "chain@file"'
+
+    suffix='127_0_0_1__18080'
+    chain="mw-chain-$suffix@plugin-traefik-provider"
+    inner="mw-inner-$suffix@plugin-traefik-provider"
+    ip="mw-ip-$suffix@plugin-traefik-provider"
+    headers="mw-headers-$suffix@plugin-traefik-provider"
+
+    # Positive: the chain and its nested chain are copied with remapped
+    # member references, and the leaf definitions survive the rewrite.
+    jq -e --arg r "bao-chain-$suffix@plugin-traefik-provider" --arg m "$chain" \
+      '.routers[$r].middlewares == [$m]' \
+      "$WORK/api.json" > /dev/null || fail "published chain router does not reference the endpoint-scoped chain"
+    jq -e --arg m "$chain" --arg ip "$ip" --arg inner "$inner" \
+      '.middlewares[$m].chain.middlewares == [$ip, $inner]' \
+      "$WORK/api.json" > /dev/null || fail "chain members were not remapped to endpoint-scoped names"
+    jq -e --arg m "$inner" --arg h "$headers" \
+      '.middlewares[$m].chain.middlewares == [$h]' \
+      "$WORK/api.json" > /dev/null || fail "the nested chain member was not remapped"
+    jq -e --arg m "$ip" \
+      '.middlewares[$m].ipAllowList.sourceRange == ["10.0.0.0/8"]' \
+      "$WORK/api.json" > /dev/null || fail "the chain leaf lost its ipAllowList sourceRange"
+
+    # Negative (N1): chain@docker wins the bare "chain" name; the losing
+    # chain@file's member (allow@docker) must not take the "allow" name.
+    chain_won="chain-$suffix@plugin-traefik-provider"
+    jq -e --arg r "bao-collide-$suffix@plugin-traefik-provider" --arg m "$chain_won" \
+      '.routers[$r].middlewares == [$m]' \
+      "$WORK/api.json" > /dev/null || fail "the chain collision winner is not what bao-collide references"
+    jq -e --arg m "$chain_won" --arg c "compress-$suffix@plugin-traefik-provider" \
+      '.middlewares[$m].chain.middlewares == [$c]' \
+      "$WORK/api.json" > /dev/null || fail "the winning chain@docker was not copied with remapped members"
+    jq -e --arg r "bao-direct-$suffix@plugin-traefik-provider" --arg m "allow-$suffix@plugin-traefik-provider" \
+      '.routers[$r].middlewares == [$m]' \
+      "$WORK/api.json" > /dev/null || fail "bao-direct lost its directly referenced allow@file (N1 regression)"
+    jq -e --arg m "allow-$suffix@plugin-traefik-provider" \
+      '.middlewares[$m].ipAllowList.sourceRange == ["10.99.0.0/16"]' \
+      "$WORK/api.json" > /dev/null || fail "the published allow is not the directly referenced allow@file"
+    jq -e '[.middlewares | keys[] | select(startswith("allow-"))] | length == 1' \
+      "$WORK/api.json" > /dev/null || fail "the losing chain's member allow@docker was published under the allow name"
+    no_log 'keeping "allow@docker"'
+
+    jq -r --arg r "$chain" \
+      '"published \($r): \(.middlewares[$r].chain.middlewares | tojson)"' \
+      "$WORK/api.json"
+    jq -r --arg m "allow-$suffix@plugin-traefik-provider" \
+      '"published \($m): \(.middlewares[$m].ipAllowList | tojson)"' \
+      "$WORK/api.json"
+    ;;
   flapping)
     render_static baseline
     start_plain_mock default
@@ -1253,7 +1320,13 @@ case "$SCENARIO" in
     start_traefik
     wait_api
     wait_log 'snapshot rejected: 501 routers exceed maxRouters 500'
-    wait_log 'poll: endpoints 0/1 reached (stale 0, failed 1), routers 0 published'
+    # Round 4 (N2/N3): the counter covers only routers the plugin would
+    # process -- the mock adds 10 @internal routers, so the message says 501,
+    # not 511. The WARN is deduped per endpoint: one line on entering the
+    # rejected state, no repetition while it persists.
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1), routers 0 published' 3 200
+    (( "$(log_count 'snapshot rejected: 501 routers exceed maxRouters 500')" == 1 )) ||
+      fail "steady-state rejection WARN repeated: $(log_count 'snapshot rejected')"
     api_ready
     published="$(plugin_router_count)"
     [[ "$published" == "0" ]] || fail "a rejected snapshot published $published routers"
@@ -1264,10 +1337,25 @@ case "$SCENARIO" in
     audit_no_panic
 
     # Negative control: the limit is not off by one and is not a ban. 500
-    # routers is at the limit and is published in full.
+    # routers is at the limit and is published in full -- on top of the 10
+    # @internal routers the mock adds (510 map entries), which the old
+    # counter that counted @internal would have rejected (N2 control).
     printf 'maxrouters-500\n' > "$WORK/mock-mode"
     wait_log 'poll: endpoints 1/1 reached (stale 0, failed 0), routers 500 published'
     wait_plugin_router_count 500
+
+    # Back over the limit: a new rejected episode warns again, exactly once
+    # (N3 re-arm after the accepted snapshot pruned the dedupe key). Without
+    # a staleTimeout the provider-level fail-safe keeps the recovered 500
+    # routers published while the endpoint stays rejected: the WARN count
+    # must stay at 2 while those "keeping last known configuration" polls
+    # accumulate.
+    printf 'maxrouters-501\n' > "$WORK/mock-mode"
+    wait_log_count 'snapshot rejected: 501 routers exceed maxRouters 500' 2 200
+    wait_log_count 'poll: endpoints 0/1 reached (stale 0, failed 1), routers 500 published' 3 200
+    (( "$(log_count 'snapshot rejected: 501 routers exceed maxRouters 500')" == 2 )) ||
+      fail "re-armed rejection WARN repeated: $(log_count 'snapshot rejected')"
+    api_ready || fail "Traefik API stopped serving after a rejected snapshot"
     ;;
   *)
     fail "unknown scenario '$SCENARIO'"

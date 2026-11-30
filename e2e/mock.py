@@ -7,8 +7,10 @@ modes: refuse (no listener -> TCP connection refused), malformed/truncated
 (a router with a weighted service that produces a steady-state WARN).
 
 Policy modes (backward compatible, all additive): middleware (S1 passthrough),
-mw-multifield (A1: a definition that sets retry AND forwardAuth) and
-maxrouters-<n> (A3: a leaf with n publishable routers, generated on the fly).
+mw-multifield (A1: a definition that sets retry AND forwardAuth), mw-chain
+(N5/N1: chains - one nested, one losing a bare-name collision) and
+maxrouters-<n> (A3/N2: a leaf with n publishable routers plus the @internal
+baseline, generated on the fly).
 
 Every request is reported as "path=<path> token_present=<bool>" so a scenario
 can prove where the auth credential arrived and where it did not (B1: the
@@ -24,6 +26,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = open(os.path.join(ROOT, "rawdata.json"), "rb").read()
 MIDDLEWARE_FIXTURE = open(os.path.join(ROOT, "rawdata-middleware.json"), "rb").read()
 MULTIFIELD_FIXTURE = open(os.path.join(ROOT, "rawdata-multifield.json"), "rb").read()
+CHAIN_FIXTURE = open(os.path.join(ROOT, "rawdata-chain.json"), "rb").read()
 UNSUPPORTED_FIXTURE = open(os.path.join(ROOT, "rawdata-unsupported.json"), "rb").read()
 MODE_FILE = os.environ.get("TP_MOCK_MODE_FILE")
 MODE = os.environ.get("TP_MOCK_MODE", "default")
@@ -74,8 +77,14 @@ def mode():
     return MODE
 
 
+# N2: every real leaf also carries @internal routers (api, dashboard, ping);
+# the generator adds ten so the maxrouters scenarios prove they do not count
+# against maxRouters -- the 500-router control is 510 map entries.
+INTERNAL_ROUTER_COUNT = 10
+
+
 def many_routers(count):
-    """A leaf with `count` publishable routers, one service each, for A3."""
+    """A leaf with `count` publishable routers plus the @internal baseline."""
     routers, services = [], []
     for i in range(count):
         name = "r%03d@file" % i
@@ -85,6 +94,11 @@ def many_routers(count):
         )
         services.append(
             '"%s":{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:1/"}]}}' % name
+        )
+    for i in range(INTERNAL_ROUTER_COUNT):
+        routers.append(
+            '"extra%02d@internal":{"entryPoints":["traefik"],"service":"api@internal",'
+            '"rule":"PathPrefix(`/extra%02d`)","status":"enabled"}' % (i, i)
         )
     return ('{"routers":{' + ",".join(routers)
             + '},"services":{' + ",".join(services) + "}}").encode()
@@ -100,6 +114,8 @@ def body_for(current):
         return MIDDLEWARE_FIXTURE
     if current == "mw-multifield":
         return MULTIFIELD_FIXTURE
+    if current == "mw-chain":
+        return CHAIN_FIXTURE
     if current == "unsupported":
         return UNSUPPORTED_FIXTURE
     if current == "malformed":
