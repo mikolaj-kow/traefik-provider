@@ -4,8 +4,9 @@
 # Usage: TRAEFIK_BIN=/path/to/traefik bash e2e/run.sh <scenario>
 # Scenarios: baseline enforce warn tls-auth badpin noauth insecure panic stale
 # secure secure-eptls mtls mtls-no-cert tls-conflict tls-leaf tls-leaf-badca
-# middleware flapping malformed-json truncated-json slow-endpoint all-down
-# all-down-ttl warn-dedupe pin-rotate
+# tls-leaf-sni tls-leaf-sni-nocert middleware mw-multifield flapping
+# malformed-json truncated-json slow-endpoint all-down all-down-ttl warn-dedupe
+# pin-rotate maxrouters-off
 #
 # Everything generated at runtime lives in a temporary directory: no logs,
 # PIDs, keys or plugin copies are written into the repository.
@@ -52,6 +53,13 @@ cleanup() {
   if [[ $rc -ne 0 ]]; then
     echo "--- traefik.log (tail) ---" >&2
     tail -n 40 "$WORK/traefik.log" 2>/dev/null >&2 || true
+    if [[ -f "$WORK/leaf-traefik.log" ]]; then
+      echo "--- leaf-traefik.log (ERR/WRN, tail) ---" >&2
+      sed 's/\x1b\[[0-9;]*m//g' "$WORK/leaf-traefik.log" 2>/dev/null |
+        grep -E ' ERR | WRN ' | tail -n 20 >&2 || true
+      echo "--- leaf-access.log (tail) ---" >&2
+      tail -n 10 "$WORK/leaf-access.log" 2>/dev/null >&2 || true
+    fi
   fi
   rm -rf "$WORK"
   exit "$rc"
@@ -140,6 +148,47 @@ gen_leaf_certs() {
   TP_CA="$WORK/leaf-ca.pem"
   TP_SERVER_NAME="127.0.0.1"
   export TP_CA TP_SERVER_NAME
+}
+
+# S6b round 3 (E1): the transition state of the deployment plan on a real
+# Traefik. One private CA signs a server certificate whose ONLY identity is the
+# DNS name leaf.local (no IP SAN) and the hub's client certificate. The server
+# certificate is NOT the default one: the leaf holds a separate, self-signed
+# and CA-untrusted default-store certificate, so leaf.local is only ever
+# served when a client asks for it by SNI. A client that does not send SNI
+# gets the default certificate and cannot verify it against the CA.
+# Everything is generated into WORK and never committed.
+gen_sni_certs() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/sni-ca-key.pem" -out "$WORK/sni-ca.pem" \
+    -subj "/CN=S6b SNI E2E CA" -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign" > /dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK/sni-server-key.pem" -out "$WORK/sni-server.csr" \
+    -subj "/CN=leaf.local" > /dev/null 2>&1
+  openssl x509 -req -in "$WORK/sni-server.csr" \
+    -CA "$WORK/sni-ca.pem" -CAkey "$WORK/sni-ca-key.pem" \
+    -out "$WORK/sni-server-cert.pem" -days 1 \
+    -extfile <(printf '%s\n' \
+      "subjectAltName=DNS:leaf.local" \
+      "extendedKeyUsage=serverAuth") > /dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK/sni-client-key.pem" -out "$WORK/sni-client.csr" \
+    -subj "/CN=traefik-provider" > /dev/null 2>&1
+  openssl x509 -req -in "$WORK/sni-client.csr" \
+    -CA "$WORK/sni-ca.pem" -CAkey "$WORK/sni-ca-key.pem" \
+    -out "$WORK/sni-client-cert.pem" -days 1 \
+    -extfile <(printf '%s\n' "extendedKeyUsage=clientAuth") > /dev/null 2>&1
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/sni-default-key.pem" -out "$WORK/sni-default-cert.pem" \
+    -subj "/CN=leaf-default" -addext "subjectAltName=IP:127.0.0.1" \
+    > /dev/null 2>&1
+
+  TP_CA="$WORK/sni-ca.pem"
+  TP_CLIENT_CERT="$WORK/sni-client-cert.pem"
+  TP_CLIENT_KEY="$WORK/sni-client-key.pem"
+  TP_SERVER_NAME="leaf.local"
+  export TP_CA TP_CLIENT_CERT TP_CLIENT_KEY TP_SERVER_NAME
 }
 
 # Unrelated self-signed CA for the negative scenario: chain verification must
@@ -233,6 +282,72 @@ tls:
         certFile: $WORK/leaf-server-cert.pem
         keyFile: $WORK/leaf-server-key.pem
 EOF
+  run_leaf
+}
+
+# S6b round 3 (E1): the transition state of the deployment plan, on a real
+# Traefik. ONE plain entry point (:18082) carries TWO routers side by side: a
+# plain one (no tls) and a TLS one with router-level tls.options that require
+# a client certificate (mTLS).
+#
+# Two Traefik 3.8.0 rules shape this config:
+#
+#   - A router's TLS options are selected by SNI, from the Host matchers of
+#     its rule. A rule without a Host matcher gets the default options ("No
+#     domain found in rule ..., the TLS option ... cannot be applied") and
+#     mTLS is silently NOT enforced, so the TLS router names the DNS name.
+#   - Routing happens after the handshake, on the Host header. The plugin
+#     dials the IP, so its Host header is the IP: the rule names it too.
+#
+# The leaf.local certificate comes from tls.certificates and is selected by
+# SNI only; the store's default certificate is a different, CA-untrusted one.
+# (The store is named on the certificate on purpose: without it Traefik logs
+# at DEBUG that it falls back to the default store, quoting a PEM marker.)
+start_leaf_sni() {
+  cat > "$WORK/leaf-dynamic.yml" <<EOF
+http:
+  routers:
+    leaf-api:
+      entryPoints:
+        - leaf
+      rule: "(Host(\`leaf.local\`) || Host(\`127.0.0.1\`)) && PathPrefix(\`/api/rawdata\`)"
+      service: leaf-mock
+      tls:
+        options: leaf-mtls
+    leaf-plain:
+      entryPoints:
+        - leaf
+      rule: "PathPrefix(\`/\`)"
+      service: leaf-mock
+  services:
+    leaf-mock:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:18080"
+tls:
+  certificates:
+    - certFile: $WORK/sni-server-cert.pem
+      keyFile: $WORK/sni-server-key.pem
+      stores:
+        - default
+  stores:
+    default:
+      defaultCertificate:
+        certFile: $WORK/sni-default-cert.pem
+        keyFile: $WORK/sni-default-key.pem
+  options:
+    leaf-mtls:
+      clientAuth:
+        clientAuthType: RequireAndVerifyClientCert
+        caFiles:
+          - $WORK/sni-ca.pem
+EOF
+  run_leaf
+}
+
+# run_leaf starts the second Traefik (same pinned binary, no plugins) with the
+# dynamic config written to leaf-dynamic.yml and an access log.
+run_leaf() {
   cat > "$WORK/leaf-static.yml" <<EOF
 entryPoints:
   leaf: {address: ":18082"}
@@ -289,6 +404,22 @@ has_router() {
   jq -e --arg n "$1" \
     '[.routers | keys[] | select(endswith("@plugin-traefik-provider")) | select(contains($n))] | length > 0' \
     "$WORK/api.json" > /dev/null 2>&1
+}
+
+plugin_router_count() {
+  jq '[.routers // {} | keys[] | select(endswith("@plugin-traefik-provider"))] | length' \
+    "$WORK/api.json" 2>/dev/null || echo 0
+}
+
+# Traefik applies a provider's configuration asynchronously: the plugin's own
+# status line can already report a snapshot that the API has not listed yet.
+wait_plugin_router_count() {
+  local want="$1" i
+  for i in $(seq 1 80); do
+    if api_ready && [[ "$(plugin_router_count)" == "$want" ]]; then return 0; fi
+    sleep 0.25
+  done
+  fail "expected $want routers @plugin-traefik-provider in rawdata, found $(plugin_router_count)"
 }
 
 wait_router() {
@@ -470,6 +601,85 @@ verify_leaf_no_sni() {
     | openssl x509 -noout -subject 2>/dev/null || true)"
   grep -q '127.0.0.1' <<<"$subject" ||
     fail "no-SNI handshake did not get the IP-SAN default-store certificate: ${subject:-none}"
+}
+
+# Waits for a line in the leaf access log (common format): "GET <path>
+# <protocol>" answered with <status> by router <router>.
+wait_leaf_access_line() {
+  local path="$1" protocol="$2" status="$3" router="$4" i
+  for i in $(seq 1 80); do
+    if grep -F -- "\"GET $path $protocol\" $status" "$WORK/leaf-access.log" 2>/dev/null |
+      grep -Fq -- "\"$router\""; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  fail "leaf access log has no '$path $protocol -> $status via $router' line"
+}
+
+# S6b round 3 (E1): the leaf must serve the leaf.local certificate by SNI and
+# bind the router's TLS options (client certificate) to that name. Three
+# probes with openssl pin down what does the work:
+#
+#   - SNI leaf.local + client certificate: verified against the private CA;
+#   - no SNI, and an unknown SNI: the DEFAULT-store certificate, which is not
+#     leaf.local and not CA-signed -- so the poll can only verify because it
+#     sends SNI;
+#   - SNI leaf.local WITHOUT a client certificate: the handshake is refused
+#     with "certificate required". stdin is held open for a second so the
+#     alert is read before s_client exits.
+verify_leaf_sni() {
+  local i out
+
+  for i in $(seq 1 80); do
+    out="$(echo | openssl s_client -connect 127.0.0.1:18082 -servername leaf.local \
+      -CAfile "$TP_CA" -cert "$TP_CLIENT_CERT" -key "$TP_CLIENT_KEY" 2>/dev/null || true)"
+    grep -q 'Verify return code: 0 (ok)' <<<"$out" && break
+    sleep 0.25
+  done
+  grep -q 'subject=CN=leaf.local' <<<"$out" ||
+    fail "SNI leaf.local did not get the leaf.local certificate: $(grep '^subject=' <<<"$out")"
+  grep -q 'Verify return code: 0 (ok)' <<<"$out" ||
+    fail "leaf.local certificate did not verify against the private CA: $(grep 'Verify return' <<<"$out")"
+
+  for sni in other.local ""; do
+    out="$(echo | openssl s_client -connect 127.0.0.1:18082 ${sni:+-servername "$sni"} \
+      -cert "$TP_CLIENT_CERT" -key "$TP_CLIENT_KEY" 2>/dev/null || true)"
+    grep -q 'subject=CN=leaf-default' <<<"$out" ||
+      fail "SNI '${sni:-<none>}' did not get the default-store certificate: $(grep '^subject=' <<<"$out")"
+    if grep -q 'subject=CN=leaf.local' <<<"$out"; then
+      fail "leaf.local certificate served without asking for it by SNI"
+    fi
+  done
+
+  out="$(( sleep 1; echo ) | openssl s_client -connect 127.0.0.1:18082 -servername leaf.local \
+    -CAfile "$TP_CA" 2>&1 || true)"
+  grep -q 'alert certificate required' <<<"$out" ||
+    fail "leaf accepted the TLS handshake without a client certificate: $(grep -E 'alert|error|DONE' <<<"$out")"
+}
+
+# B1: the startup probe of the plain-HTTP webPort must not carry the auth
+# credential. In the scenarios that use it, the mock on 18080 is that
+# webPort: "/" is only ever requested by the probe, while the poll (forwarded
+# by the leaf Traefik) must still authenticate.
+assert_web_probe_without_token() {
+  grep -qF 'path=/ token_present=False' "$WORK/mock.log" 2>/dev/null ||
+    fail "webPort probe not seen, or it arrived without its report: $(grep -F 'path=/ ' "$WORK/mock.log" 2>/dev/null | head -n 3)"
+  if grep -qF 'path=/ token_present=True' "$WORK/mock.log" 2>/dev/null; then
+    fail "auth credential sent in clear text to the plain-HTTP webPort probe"
+  fi
+  grep -qF 'path=/api/rawdata token_present=True' "$WORK/mock.log" 2>/dev/null ||
+    fail "the poll through the leaf did not carry the auth credential"
+}
+
+# A1: nothing under a forwardAuth key, anywhere in the hub's rawdata.
+assert_no_forward_auth() {
+  local hits
+  hits="$(jq -c '[paths | select(.[-1] == "forwardAuth")]' "$WORK/api.json" 2>/dev/null || true)"
+  [[ "$hits" == "[]" ]] || fail "forwardAuth reached the hub rawdata: $hits"
+  if grep -qF 'evil' "$WORK/api.json" 2>/dev/null; then
+    fail "the smuggled forwardAuth address reached the hub rawdata"
+  fi
 }
 
 # S6b scheme-fix regression under Yaegi v2: while the leaf's tls block is
@@ -681,6 +891,70 @@ case "$SCENARIO" in
     # the auth header untouched).
     wait_leaf_access
     assert_published_urls_http
+    # B1: that header belongs to the poll. The probe of the plain-HTTP
+    # webPort (the mock on 18080) must arrive without it.
+    assert_web_probe_without_token
+    audit_secret_material
+    audit_no_panic
+    ;;
+  tls-leaf-sni)
+    # S6b round 3 (E1), positive: the transition state of the deployment plan
+    # on a real Traefik 3.8.0. One plain entry point of the leaf carries a
+    # plain router and a TLS router with router-level TLS options (client
+    # certificate required) side by side. The hub dials the IP and identifies
+    # as leaf.local: Go sends SNI for a ServerName that is a name, so the leaf
+    # serves the SNI-selected certificate -- not the default-store one -- and
+    # applies the mTLS options bound to that name.
+    gen_sni_certs
+    render_static leaf-sni
+    start_plain_mock default
+    start_leaf_sni
+    start_traefik
+    wait_api
+    verify_leaf_sni
+    wait_router 'whoami-127_0_0_1__18082'
+    wait_log 'poll: endpoints 1/1 reached'
+    # The poll traversed the leaf's TLS router: the mock behind the leaf is
+    # only reachable through it, and the line carries the TLS router's name
+    # over HTTP/2 (negotiated on the TLS side of the entry point).
+    wait_leaf_access_line '/api/rawdata' 'HTTP/2.0' 200 'leaf-api@file'
+    assert_published_urls_http
+    # Parallel operation on the same entry point: while the plugin keeps
+    # polling over TLS, a plain-HTTP request for the same path is answered by
+    # the plain router (200), not by the TLS one.
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+      http://127.0.0.1:18082/api/rawdata || true)"
+    [[ "$code" == "200" ]] ||
+      fail "plain HTTP on the leaf entry point answered ${code:-nothing}, expected 200 from the plain router"
+    wait_leaf_access_line '/api/rawdata' 'HTTP/1.1' 200 'leaf-plain@file'
+    assert_web_probe_without_token
+    audit_secret_material
+    audit_no_panic
+    ;;
+  tls-leaf-sni-nocert)
+    # Negative: the same leaf, SNI and CA, but the plugin has no client
+    # certificate. The TLS router requires one, so the handshake is refused
+    # and the provider stays fail-safe: nothing published, no crash, Traefik
+    # keeps serving its API.
+    gen_sni_certs
+    render_static leaf-sni-nocert
+    start_plain_mock default
+    start_leaf_sni
+    start_traefik
+    wait_api
+    wait_log 'remote error: tls: certificate required'
+    wait_log 'poll: endpoints 0/1 reached'
+    wait_no_router 'whoami-127_0_0_1__18082'
+    no_log 'poll: endpoints 1/1 reached'
+    # No handshake completed, so no request ever reached the leaf's routers
+    # or the mock behind them.
+    if grep -q 'api/rawdata' "$WORK/leaf-access.log" 2>/dev/null; then
+      fail "a poll reached the leaf's TLS router without a client certificate"
+    fi
+    if grep -qF 'path=/api/rawdata' "$WORK/mock.log" 2>/dev/null; then
+      fail "the poll reached the mock behind the leaf without a client certificate"
+    fi
+    api_ready || fail "Traefik API stopped serving after a failed handshake"
     audit_secret_material
     audit_no_panic
     ;;
@@ -744,6 +1018,29 @@ case "$SCENARIO" in
     jq -r --arg m "$allowlist" \
       '"published \($m): \(.middlewares[$m].ipAllowList | tojson)"' \
       "$WORK/api.json"
+    ;;
+  mw-multifield)
+    # S6b round 3 (E2 / A1): a leaf definition that sets TWO middleware
+    # types, an allowed one (retry) and a blocked one (forwardAuth). It used
+    # to pass the allow list as "retry" and publish the forwardAuth with it.
+    # The middleware is skipped with a WARN naming both types, the router is
+    # published without it and nothing under forwardAuth reaches the hub.
+    render_static baseline
+    start_plain_mock mw-multifield
+    start_traefik
+    wait_api
+    wait_router 'bao-127_0_0_1__18080'
+    wait_log 'middleware "bao-gate@file" skipped for router "bao@file": 2 middleware types set (retry, forwardAuth), exactly one is required'
+
+    suffix='127_0_0_1__18080'
+    jq -e --arg r "bao-$suffix@plugin-traefik-provider" \
+      '((.routers[$r].middlewares // []) | length) == 0' \
+      "$WORK/api.json" > /dev/null || fail "router published with the multi-type middleware attached"
+    jq -e '[((.middlewares // {}) | keys[]) | select(contains("bao-gate"))] | length == 0' \
+      "$WORK/api.json" > /dev/null || fail "the multi-type middleware definition was published"
+    assert_no_forward_auth
+    # The rejection names the real reason, not an allow-list miss.
+    no_log 'not in passthroughMiddlewares'
     ;;
   flapping)
     render_static baseline
@@ -945,6 +1242,32 @@ case "$SCENARIO" in
     wait_router 'whoami-127_0_0_1__18082'
     audit_secret_material
     audit_no_panic
+    ;;
+  maxrouters-off)
+    # S6b round 3 (E3 / A3): maxRouters (default 500) with NO policy block,
+    # the default configuration. The limit used to be skipped whenever the
+    # mode was off, so a leaf could publish any number of routers and the
+    # only bound was the 32 MiB body limit.
+    render_static maxrouters
+    start_plain_mock maxrouters-501
+    start_traefik
+    wait_api
+    wait_log 'snapshot rejected: 501 routers exceed maxRouters 500'
+    wait_log 'poll: endpoints 0/1 reached (stale 0, failed 1), routers 0 published'
+    api_ready
+    published="$(plugin_router_count)"
+    [[ "$published" == "0" ]] || fail "a rejected snapshot published $published routers"
+    # The rejection is the router count, not the body size.
+    no_log 'response body too large'
+    no_log 'poll: endpoints 1/1 reached'
+    api_ready || fail "Traefik API stopped serving after a rejected snapshot"
+    audit_no_panic
+
+    # Negative control: the limit is not off by one and is not a ban. 500
+    # routers is at the limit and is published in full.
+    printf 'maxrouters-500\n' > "$WORK/mock-mode"
+    wait_log 'poll: endpoints 1/1 reached (stale 0, failed 0), routers 500 published'
+    wait_plugin_router_count 500
     ;;
   *)
     fail "unknown scenario '$SCENARIO'"

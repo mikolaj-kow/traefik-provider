@@ -164,8 +164,27 @@ providers:
 
 The `policy`, `tls` and `auth` blocks of an endpoint **replace** the global
 block; they are not merged. If no policy block is present, `mode` is `off` and
-no filtering happens. See [SECURITY.md](SECURITY.md) for the threat model,
-defaults, fail-safe behaviour, limitations and a step-by-step rollout guide.
+no router is filtered by host, entry point or rule. See [SECURITY.md](SECURITY.md)
+for the threat model, defaults, fail-safe behaviour, limitations and a
+step-by-step rollout guide.
+
+Policy details:
+
+* `maxRouters` (default 500) counts the routers of one leaf snapshot before
+  any filtering and holds in **every** mode, `off` included: it bounds what one
+  leaf can push into the hub regardless of filtering. A snapshot above the
+  limit is rejected as a whole — the endpoint counts as failed, nothing of it
+  is published and the fail-safe keeps the last good configuration.
+* `allowedEntryPoints`: a router without `entryPoints` is served by **every**
+  entry point of the instance hosting it, so it cannot satisfy an allow list.
+  As soon as `allowedEntryPoints` is set, such a router is rejected
+  (`enforce`) or kept with a WARN (`warn`).
+* `maxPriority` is compared against the priority Traefik applies: the explicit
+  `priority` when it is set, otherwise the length of the rule (the longer rule
+  wins).
+* A published service carries exactly one server — the leaf's `webPort` —
+  however many servers the source load balancer lists: they all map to that
+  one URL, and N copies would only have built N identical upstreams.
 
 ### Endpoint Object
 
@@ -205,6 +224,13 @@ anchor (`ca` or `caFile` with optional `serverName`) **or** a leaf
 of both is rejected at startup with `pinSha256 and ca/caFile are mutually
 exclusive` instead of silently demoting the CA.
 
+`insecureSkipVerify` (alias `ignoreInsecure`) skips certificate verification
+altogether, so a `ca`/`caFile` configured next to it takes no part in the
+handshake: **the CA is ignored**. The combination is insecure rather than
+invalid, so it is not an error and existing configurations keep starting, but
+it is reported at startup with `WARN: tls.ca/caFile is ignored ...`. Remove
+one of the two — the CA, or the insecure option.
+
 `tls` governs **only the poll connection to `apiPort`**. It never changes the
 scheme of the published backends: every published service targets `webPort`
 over plain `http://`, because `webPort` TLS is not a plugin setting (and never
@@ -216,6 +242,20 @@ leaf must serve the matching certificate (IP SAN) from its default
 certificate store. The committed E2E scenarios `tls-leaf` (positive: poll
 succeeds and backends stay `http://`) and `tls-leaf-badca` (negative: wrong
 `caFile` fails safe) prove both paths under a real Traefik.
+
+With a DNS name as `serverName` — `host` may stay the IP — Go sends SNI and
+Traefik selects the certificate by SNI, so the leaf's default certificate is
+left untouched and its router-level `tls.options` (for example a client
+certificate requirement) apply to that name. Two Traefik 3.8 rules shape the
+leaf's router: TLS options are bound to the hosts of the router's rule and
+chosen by SNI, so a rule without a `Host` matcher gets the default options
+(and no mTLS); and the request is routed on its `Host` header, which for this
+plugin is the dialled IP. The leaf's TLS router rule has to name both, for
+example `(Host(\`leaf.example\`) || Host(\`10.0.0.5\`)) && PathPrefix(\`/api/rawdata\`)`,
+and `clientAuth` is configured as `clientAuthType`. The scenario `tls-leaf-sni`
+proves this path on a real Traefik — SNI-selected certificate, mTLS, a plain
+router on the same entry point — and `tls-leaf-sni-nocert` its refusal without
+a client certificate.
 
 For mutual TLS the same block carries the client identity: `certFile`/`keyFile`
 (or `cert`/`key` inline, or `certEnv`/`keyEnv`) plus `caFile`/`serverName` for
@@ -235,7 +275,9 @@ point of the source router, and no resolver means no twins: both unchanged.
 
 Ports must be in `1..65535`; IPv6 literals (for example `::1`) are supported.
 Startup probes are diagnostic only: a `4xx` on `webPort` is normal, a `5xx` is
-logged as unhealthy, and any endpoint is retried on the next poll.
+logged as unhealthy, and any endpoint is retried on the next poll. The probes
+request `/` once per port: the `auth` credential goes to the `apiPort` probe
+only, and the `webPort` probe — plain HTTP — carries none.
 
 ## Security
 
@@ -260,7 +302,10 @@ against a real Traefik v3.8.0 / Yaegi v2 binary: baseline, enforced and warned
 policy, bad TLS pin, missing auth, insecure TLS, panic recovery, stale
 withdrawal, secure entry points (resolver mode and entry-point TLS mode),
 mutual TLS with and without a client certificate, the pin+CA startup error,
-plus a short fuzz run of the S2 rule lexer.
+leaf TLS without and with SNI (the latter with plain and TLS routers side by
+side on one entry point and mTLS), a middleware definition that sets two
+types, `maxRouters` with the policy off, plus a short fuzz run of the S2 rule
+lexer.
 
 ## Breaking changes
 
@@ -305,6 +350,17 @@ by their bare name under this provider; `@internal` and undefined
 router on the destination. `ruleSyntax` is **not** propagated: the vendored
 `github.com/traefik/genconf` v0.5.2 (latest release) has no such field on
 `dynamic.Router`.
+
+A middleware definition is copied as it is, so it is copied only when it sets
+**exactly one** type. A definition that sets several — for example `retry`
+together with `forwardAuth` — would pass the allow list as the allowed type and
+publish the blocked one with it, so it is skipped with a WARN naming every type
+it sets, and the router is published without it. A reference to a middleware the
+leaf does not define is skipped with a WARN as well (`@internal` references
+stay silent). Endpoint-scoped names drop the provider suffix, so `foo@file` and
+`foo@docker` would publish under the same name: when a router uses both, the
+smallest source key wins — the same rule as for router names — and routers
+referencing the other are published without it, with a WARN naming both.
 
 ### ✅ Perfect for:
 

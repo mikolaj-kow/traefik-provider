@@ -5,6 +5,14 @@ can be changed while the process runs by rewriting TP_MOCK_MODE_FILE. Chaos
 modes: refuse (no listener -> TCP connection refused), malformed/truncated
 (HTTP 200 with undecodable JSON), slow (sleep past connTimeout) and unsupported
 (a router with a weighted service that produces a steady-state WARN).
+
+Policy modes (backward compatible, all additive): middleware (S1 passthrough),
+mw-multifield (A1: a definition that sets retry AND forwardAuth) and
+maxrouters-<n> (A3: a leaf with n publishable routers, generated on the fly).
+
+Every request is reported as "path=<path> token_present=<bool>" so a scenario
+can prove where the auth credential arrived and where it did not (B1: the
+plain-HTTP webPort probe). The token itself is never printed.
 """
 
 import http.server
@@ -15,11 +23,13 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = open(os.path.join(ROOT, "rawdata.json"), "rb").read()
 MIDDLEWARE_FIXTURE = open(os.path.join(ROOT, "rawdata-middleware.json"), "rb").read()
+MULTIFIELD_FIXTURE = open(os.path.join(ROOT, "rawdata-multifield.json"), "rb").read()
 UNSUPPORTED_FIXTURE = open(os.path.join(ROOT, "rawdata-unsupported.json"), "rb").read()
 MODE_FILE = os.environ.get("TP_MOCK_MODE_FILE")
 MODE = os.environ.get("TP_MOCK_MODE", "default")
 PORT = int(os.environ.get("TP_MOCK_PORT", "18080"))
 SLOW_SECONDS = float(os.environ.get("TP_MOCK_SLOW_SECONDS", "2"))
+TOKEN = os.environ.get("TP_E2E_TOKEN", "")
 
 # Both bodies carry HTTP 200: the provider must fail on JSON decoding, not on
 # the status code. The truncated one is a valid prefix cut inside an object.
@@ -64,6 +74,43 @@ def mode():
     return MODE
 
 
+def many_routers(count):
+    """A leaf with `count` publishable routers, one service each, for A3."""
+    routers, services = [], []
+    for i in range(count):
+        name = "r%03d@file" % i
+        routers.append(
+            '"%s":{"entryPoints":["web"],"service":"%s",'
+            '"rule":"Host(`r%03d.example.com`)","status":"enabled"}' % (name, name, i)
+        )
+        services.append(
+            '"%s":{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:1/"}]}}' % name
+        )
+    return ('{"routers":{' + ",".join(routers)
+            + '},"services":{' + ",".join(services) + "}}").encode()
+
+
+def body_for(current):
+    """The rawdata body of a mode, or None when the mode is not a body mode."""
+    if current == "s2-host":
+        return S2_HOST
+    if current == "s4-secure":
+        return S4_SECURE
+    if current == "middleware":
+        return MIDDLEWARE_FIXTURE
+    if current == "mw-multifield":
+        return MULTIFIELD_FIXTURE
+    if current == "unsupported":
+        return UNSUPPORTED_FIXTURE
+    if current == "malformed":
+        return MALFORMED
+    if current == "truncated":
+        return TRUNCATED
+    if current.startswith("maxrouters-"):
+        return many_routers(int(current.split("-", 1)[1]))
+    return None
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self, status, body):
         self.send_response(status)
@@ -74,25 +121,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         current = mode()
+        # Never the token itself, only whether it was present on this hop.
+        print(
+            "path=%s token_present=%s"
+            % (self.path, bool(TOKEN) and self.headers.get("X-Provider-Token") == TOKEN),
+            flush=True,
+        )
         if self.path != "/api/rawdata":
             return self.answer(404, b'{"error":"not found"}')
-        if current == "s2-host":
-            return self.answer(200, S2_HOST)
-        if current == "s4-secure":
-            return self.answer(200, S4_SECURE)
-        if current == "middleware":
-            return self.answer(200, MIDDLEWARE_FIXTURE)
-        if current == "unsupported":
-            return self.answer(200, UNSUPPORTED_FIXTURE)
-        if current == "malformed":
-            return self.answer(200, MALFORMED)
-        if current == "truncated":
-            return self.answer(200, TRUNCATED)
         if current == "slow":
             time.sleep(SLOW_SECONDS)
             return self.answer(200, FIXTURE)
         if current == "down":
             return self.answer(500, b'{"error":"mock disabled"}')
+        body = body_for(current)
+        if body is not None:
+            return self.answer(200, body)
         return self.answer(200, FIXTURE)
 
     def log_message(self, fmt, *args):

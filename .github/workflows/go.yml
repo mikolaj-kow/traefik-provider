@@ -222,6 +222,8 @@ jobs:
   # S5: scenariusze bezpieczenstwa S0-S4 pod prawdziwym Traefikiem 3.8.0
   # (Yaegi v2) + fuzz leksera regul z S2. Harness jest w repo (e2e/), wiec
   # kazdy run jest powtarzalny; logi trafiaja tylko do RUNNER_TEMP.
+  # S6b runda 3: tls-leaf-sni (SNI + mTLS + plain rownolegle na jednym EP),
+  # mw-multifield (A1) i maxrouters-off (A3).
   security-e2e:
     name: security-e2e (Traefik v3.8.0 / Yaegi v2)
     runs-on: ubuntu-latest
@@ -266,8 +268,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$TP_E2E_LOG_DIR"
           for scenario in baseline enforce warn tls-auth badpin noauth insecure panic stale secure secure-eptls \
-            mtls mtls-no-cert tls-conflict middleware flapping malformed-json truncated-json slow-endpoint \
-            all-down all-down-ttl warn-dedupe pin-rotate; do
+            mtls mtls-no-cert tls-conflict tls-leaf tls-leaf-badca tls-leaf-sni tls-leaf-sni-nocert \
+            middleware mw-multifield flapping malformed-json truncated-json slow-endpoint \
+            all-down all-down-ttl warn-dedupe pin-rotate maxrouters-off; do
             echo "===== security scenario: $scenario ====="
             TRAEFIK_BIN="$RUNNER_TEMP/traefik" bash e2e/run.sh "$scenario"
           done

@@ -1,0 +1,24 @@
+api:
+  insecure: true
+  dashboard: false
+entryPoints:
+  traefik: {address: ":8080"}
+  web: {address: ":5180"}
+log:
+  level: DEBUG
+experimental:
+  localPlugins:
+    traefik-provider: {moduleName: github.com/mikolaj-kow/traefik-provider}
+providers:
+  file: {filename: __E2E_DIR__/dynamic.yml, watch: true}
+  plugin:
+    traefik-provider:
+      pollInterval: "1s"
+      connTimeout: "5s"
+      # 501 routers with one service each are ~95 KiB of JSON: above the usual
+      # 64 KiB test budget, so the body limit is raised here on purpose. The
+      # rejection under test is maxRouters, not the body size.
+      maxResponseBytes: 262144
+      # No policy block at all: mode is off, the default.
+      endpoints:
+        - {host: 127.0.0.1, apiPort: 18080, webPort: 18080}
